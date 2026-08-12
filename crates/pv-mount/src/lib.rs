@@ -1,20 +1,17 @@
 //! Монтирование расшифрованного тома как диска через WinFsp.
 //!
-//! Реализует плоскую (без подкаталогов) файловую систему поверх `VaultStore`: файлы тома
-//! видны как содержимое смонтированного диска (например, `Z:`), читаются/пишутся на лету
-//! (XTS в pv-core), изменения сразу сохраняются в зашифрованный `vault.bin`.
+//! Реализует файловую систему поверх `VaultStore` (файлы **и каталоги**): содержимое тома
+//! видно на смонтированном диске (например, `Z:`), читается/пишется на лету (XTS в pv-core),
+//! изменения сразу сохраняются в зашифрованный `vault.bin`.
 //!
 //! Стратегия блокировки — `CoarseGuard` (WinFsp сериализует все колбэки), поэтому состояние
 //! под обычным `Mutex`, без гонок. Ключи живут только на Rust-стороне.
-//!
-//! Ограничение MVP: плоское пространство имён (ключи с `\` или `/` в mount не показываются;
-//! доступны в самом приложении). Подкаталоги — следующий шаг.
 
 use std::ffi::c_void;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pv_core::{open_volume, EncryptedVolume, FileBackend, Header, VaultStore};
+use pv_core::{normalize_path, open_volume, EncryptedVolume, FileBackend, Header, VaultStore};
 use winfsp::filesystem::{
     DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
     VolumeInfo, WideNameInfo,
@@ -25,24 +22,34 @@ use winfsp_sys::{FILE_ACCESS_RIGHTS, FILE_FLAGS_AND_ATTRIBUTES};
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    ERROR_SUCCESS, STATUS_ACCESS_DENIED, STATUS_END_OF_FILE, STATUS_INVALID_PARAMETER,
-    STATUS_NOT_A_DIRECTORY, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND,
+    ERROR_SUCCESS, STATUS_ACCESS_DENIED, STATUS_DIRECTORY_NOT_EMPTY, STATUS_END_OF_FILE,
+    STATUS_FILE_IS_A_DIRECTORY, STATUS_INVALID_PARAMETER, STATUS_NOT_A_DIRECTORY,
+    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
 };
 use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 
 const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
-/// create_options: файл открывается как каталог.
+/// create_options: объект открывается/создаётся как каталог.
 const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
-/// cleanup flags: файл помечен на удаление.
+/// cleanup flags: объект помечен на удаление.
 const FSP_CLEANUP_DELETE: u32 = 0x0000_0001;
 
 type FspResult<T> = winfsp::Result<T>;
 
+/// Диагностическая трассировка колбэков (включается переменной окружения `PV_TRACE=1`).
+macro_rules! trace {
+    ($($arg:tt)*) => {
+        if std::env::var_os("PV_TRACE").is_some() {
+            eprintln!("[pv-mount] {}", format!($($arg)*));
+        }
+    };
+}
+
 /// Ошибка ввода-вывода тома → NTSTATUS через FspError.
 fn vault_err() -> FspError {
-    std::io::Error::new(std::io::ErrorKind::Other, "vault i/o").into()
+    std::io::Error::other("vault i/o").into()
 }
 
 /// WinFsp-рантайм установлен отдельной DLL в каталоге установки, которого нет ни в PATH, ни
@@ -75,6 +82,40 @@ fn preload_winfsp_dll() {
     }
 }
 
+/// Разрешительный security descriptor: SYSTEM, Administrators и Все — полный доступ.
+/// Без него Windows считает диск требующим прав администратора для записи (окно UAC).
+fn default_security_descriptor() -> &'static [u8] {
+    use windows::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows::Win32::Security::{GetSecurityDescriptorLength, PSECURITY_DESCRIPTOR};
+    static SD: OnceLock<Vec<u8>> = OnceLock::new();
+    SD.get_or_init(|| unsafe {
+        let mut psd = PSECURITY_DESCRIPTOR::default();
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            windows::core::w!("O:BAG:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;WD)"),
+            1, // SDDL_REVISION_1
+            &mut psd,
+            None,
+        )
+        .expect("build default security descriptor");
+        let len = GetSecurityDescriptorLength(psd) as usize;
+        // Одноразовая утечка LocalAlloc-буфера незначительна (кэшируется на процесс).
+        std::slice::from_raw_parts(psd.0 as *const u8, len).to_vec()
+    })
+}
+
+/// Скопировать SD в буфер WinFsp (если дан и вмещает) и вернуть его размер в байтах.
+fn write_security_descriptor(buffer: Option<&mut [c_void]>) -> u64 {
+    let sd = default_security_descriptor();
+    if let Some(buf) = buffer {
+        if buf.len() >= sd.len() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(sd.as_ptr(), buf.as_mut_ptr().cast::<u8>(), sd.len());
+            }
+        }
+    }
+    sd.len() as u64
+}
+
 fn now_filetime() -> u64 {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     // FILETIME: 100-нс интервалы с 1601-01-01.
@@ -95,25 +136,24 @@ fn fill_file_info(fi: &mut FileInfo, is_dir: bool, size: u64, time: u64) {
     fi.ea_size = 0;
 }
 
-/// Разбор пути WinFsp (`\`, `\name`) в ключ каталога.
-enum PathKind {
-    Root,
-    File(String),
+/// Записать имя в элемент каталога **без** завершающего NUL.
+///
+/// `WideNameInfo::set_name` добавляет NUL и включает его в длину записи, из-за чего Windows
+/// видит имя с встроенным нулевым символом (обход каталогов ломается). WinFsp ожидает длину
+/// имени без терминатора, поэтому пишем сырые UTF-16 байты сами.
+fn set_entry_name(di: &mut DirInfo<255>, name: &str) -> FspResult<()> {
+    let wide: Vec<u16> = name.encode_utf16().collect();
+    di.set_name_raw(wide.as_slice())
 }
 
-fn parse_path(name: &U16CStr) -> PathKind {
-    let s = name.to_string_lossy();
-    let trimmed = s.trim_start_matches('\\');
-    if trimmed.is_empty() {
-        PathKind::Root
-    } else {
-        PathKind::File(trimmed.to_string())
-    }
+/// Путь WinFsp (`\`, `\dir\name`) → нормализованный ключ хранилища (`""`, `dir/name`).
+fn key_of(name: &U16CStr) -> String {
+    normalize_path(&name.to_string_lossy())
 }
 
-/// Открытый хэндл: корень (с буфером каталога) либо файл (по имени-ключу).
+/// Открытый хэндл: каталог (с буфером перечисления) либо файл. В обоих — ключ хранилища.
 pub enum Handle {
-    Root(DirBuffer),
+    Dir(String, DirBuffer),
     File(String),
 }
 
@@ -126,6 +166,16 @@ struct Inner {
 impl Inner {
     fn save(&mut self) -> FspResult<()> {
         self.store.save(&mut self.volume).map_err(|_| vault_err())
+    }
+
+    /// Проверить, что родительский каталог существует.
+    fn require_parent(&self, key: &str) -> FspResult<()> {
+        let parent = pv_core::parent_of(key);
+        if parent.is_empty() || self.store.is_dir(parent) {
+            Ok(())
+        } else {
+            Err(STATUS_OBJECT_PATH_NOT_FOUND.into())
+        }
     }
 }
 
@@ -141,50 +191,58 @@ impl FileSystemContext for VaultFs {
     fn get_security_by_name(
         &self,
         file_name: &U16CStr,
-        _security_descriptor: Option<&mut [c_void]>,
+        security_descriptor: Option<&mut [c_void]>,
         _reparse_point_resolver: impl FnOnce(&U16CStr) -> Option<FileSecurity>,
     ) -> FspResult<FileSecurity> {
         let inner = self.inner.lock().unwrap();
-        match parse_path(file_name) {
-            PathKind::Root => Ok(FileSecurity {
-                reparse: false,
-                sz_security_descriptor: 0,
-                attributes: FILE_ATTRIBUTE_DIRECTORY,
-            }),
-            PathKind::File(key) => {
-                if inner.store.get(&key).is_some() {
-                    Ok(FileSecurity {
-                        reparse: false,
-                        sz_security_descriptor: 0,
-                        attributes: FILE_ATTRIBUTE_NORMAL,
-                    })
-                } else {
-                    Err(STATUS_OBJECT_NAME_NOT_FOUND.into())
-                }
-            }
-        }
+        let key = key_of(file_name);
+        trace!("get_security_by_name({key:?})");
+        let is_dir = if inner.store.is_dir(&key) {
+            true
+        } else if inner.store.is_file(&key) {
+            false
+        } else {
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND.into());
+        };
+        Ok(FileSecurity {
+            reparse: false,
+            sz_security_descriptor: write_security_descriptor(security_descriptor),
+            attributes: if is_dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL },
+        })
+    }
+
+    fn get_security(
+        &self,
+        _context: &Self::FileContext,
+        security_descriptor: Option<&mut [c_void]>,
+    ) -> FspResult<u64> {
+        Ok(write_security_descriptor(security_descriptor))
     }
 
     fn open(
         &self,
         file_name: &U16CStr,
-        _create_options: u32,
+        create_options: u32,
         _granted_access: FILE_ACCESS_RIGHTS,
         file_info: &mut OpenFileInfo,
     ) -> FspResult<Self::FileContext> {
         let inner = self.inner.lock().unwrap();
-        match parse_path(file_name) {
-            PathKind::Root => {
-                fill_file_info(file_info.as_mut(), true, 0, inner.created_time);
-                Ok(Handle::Root(DirBuffer::new()))
-            }
-            PathKind::File(key) => match inner.store.get(&key) {
-                Some(data) => {
-                    fill_file_info(file_info.as_mut(), false, data.len() as u64, inner.created_time);
-                    Ok(Handle::File(key))
+        let key = key_of(file_name);
+        trace!("open({key:?}, create_options={create_options:#x})");
+
+        if inner.store.is_dir(&key) {
+            fill_file_info(file_info.as_mut(), true, 0, inner.created_time);
+            return Ok(Handle::Dir(key, DirBuffer::new()));
+        }
+        match inner.store.get(&key) {
+            Some(data) => {
+                if create_options & FILE_DIRECTORY_FILE != 0 {
+                    return Err(STATUS_NOT_A_DIRECTORY.into());
                 }
-                None => Err(STATUS_OBJECT_NAME_NOT_FOUND.into()),
-            },
+                fill_file_info(file_info.as_mut(), false, data.len() as u64, inner.created_time);
+                Ok(Handle::File(key))
+            }
+            None => Err(STATUS_OBJECT_NAME_NOT_FOUND.into()),
         }
     }
 
@@ -203,39 +261,47 @@ impl FileSystemContext for VaultFs {
         _extra_buffer_is_reparse_point: bool,
         file_info: &mut OpenFileInfo,
     ) -> FspResult<Self::FileContext> {
-        if create_options & FILE_DIRECTORY_FILE != 0 {
-            // Подкаталоги в MVP не поддерживаются.
-            return Err(STATUS_ACCESS_DENIED.into());
-        }
         let mut inner = self.inner.lock().unwrap();
-        match parse_path(file_name) {
-            PathKind::Root => Err(STATUS_ACCESS_DENIED.into()),
-            PathKind::File(key) => {
-                if inner.store.get(&key).is_some() {
-                    return Err(STATUS_OBJECT_NAME_COLLISION.into());
-                }
-                inner.store.put(key.clone(), Vec::new());
-                inner.save()?;
-                fill_file_info(file_info.as_mut(), false, 0, inner.created_time);
-                Ok(Handle::File(key))
-            }
+        let key = key_of(file_name);
+        if key.is_empty() {
+            return Err(STATUS_ACCESS_DENIED.into()); // корень уже существует
+        }
+        if inner.store.exists(&key) {
+            return Err(STATUS_OBJECT_NAME_COLLISION.into());
+        }
+        inner.require_parent(&key)?;
+
+        if create_options & FILE_DIRECTORY_FILE != 0 {
+            inner.store.add_dir(&key);
+            inner.save()?;
+            fill_file_info(file_info.as_mut(), true, 0, inner.created_time);
+            Ok(Handle::Dir(key, DirBuffer::new()))
+        } else {
+            inner.store.put(key.clone(), Vec::new());
+            inner.save()?;
+            fill_file_info(file_info.as_mut(), false, 0, inner.created_time);
+            Ok(Handle::File(key))
         }
     }
 
     fn cleanup(&self, context: &Self::FileContext, _file_name: Option<&U16CStr>, flags: u32) {
-        if flags & FSP_CLEANUP_DELETE != 0 {
-            if let Handle::File(key) = context {
-                let mut inner = self.inner.lock().unwrap();
-                inner.store.remove(key);
-                let _ = inner.save();
-            }
+        if flags & FSP_CLEANUP_DELETE == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let removed = match context {
+            Handle::File(key) => inner.store.remove(key),
+            Handle::Dir(key, _) => inner.store.remove_dir(key),
+        };
+        if removed {
+            let _ = inner.save();
         }
     }
 
     fn get_file_info(&self, context: &Self::FileContext, file_info: &mut FileInfo) -> FspResult<()> {
         let inner = self.inner.lock().unwrap();
         match context {
-            Handle::Root(_) => fill_file_info(file_info, true, 0, inner.created_time),
+            Handle::Dir(_, _) => fill_file_info(file_info, true, 0, inner.created_time),
             Handle::File(key) => {
                 let size = inner
                     .store
@@ -245,6 +311,28 @@ impl FileSystemContext for VaultFs {
                 fill_file_info(file_info, false, size, inner.created_time);
             }
         }
+        Ok(())
+    }
+
+    fn set_basic_info(
+        &self,
+        context: &Self::FileContext,
+        _file_attributes: u32,
+        _creation_time: u64,
+        _last_access_time: u64,
+        _last_write_time: u64,
+        _last_change_time: u64,
+        file_info: &mut FileInfo,
+    ) -> FspResult<()> {
+        // Метки времени в MVP не хранятся; отвечаем текущим состоянием, чтобы копирование
+        // в проводнике (которое ставит времена) не падало.
+        self.get_file_info(context, file_info)
+    }
+
+    fn flush(&self, _context: Option<&Self::FileContext>, file_info: &mut FileInfo) -> FspResult<()> {
+        // Каждая запись уже сохраняется в том; здесь только заполняем file_info.
+        let inner = self.inner.lock().unwrap();
+        fill_file_info(file_info, false, 0, inner.created_time);
         Ok(())
     }
 
@@ -259,9 +347,9 @@ impl FileSystemContext for VaultFs {
     ) -> FspResult<()> {
         let mut inner = self.inner.lock().unwrap();
         let Handle::File(key) = context else {
-            return Err(STATUS_ACCESS_DENIED.into());
+            return Err(STATUS_FILE_IS_A_DIRECTORY.into());
         };
-        if inner.store.get(key).is_none() {
+        if !inner.store.is_file(key) {
             return Err(STATUS_OBJECT_NAME_NOT_FOUND.into());
         }
         inner.store.put(key.clone(), Vec::new());
@@ -277,21 +365,27 @@ impl FileSystemContext for VaultFs {
         marker: DirMarker,
         buffer: &mut [u8],
     ) -> FspResult<u32> {
-        let Handle::Root(dir_buffer) = context else {
+        let Handle::Dir(key, dir_buffer) = context else {
             return Err(STATUS_NOT_A_DIRECTORY.into());
         };
         let inner = self.inner.lock().unwrap();
 
-        // Наполняем буфер один раз (при marker == None); дальше только читаем.
+        // Наполняем буфер один раз за перечисление; дальше только читаем по маркеру.
         if let Ok(lock) = dir_buffer.acquire(marker.is_none(), None) {
-            for (name, size) in inner.store.list() {
-                if name.contains('\\') || name.contains('/') {
-                    continue; // плоское пространство имён
+            if !key.is_empty() {
+                // Для не-корневых каталогов Windows ожидает "." и "..".
+                for dot in [".", ".."] {
+                    let mut di = DirInfo::<255>::new();
+                    set_entry_name(&mut di, dot)?;
+                    fill_file_info(di.file_info_mut(), true, 0, inner.created_time);
+                    lock.write(&mut di)?;
                 }
-                let mut dir_info = DirInfo::<255>::new();
-                dir_info.set_name(&name)?;
-                fill_file_info(dir_info.file_info_mut(), false, size, inner.created_time);
-                lock.write(&mut dir_info)?;
+            }
+            for entry in inner.store.children(key) {
+                let mut di = DirInfo::<255>::new();
+                set_entry_name(&mut di, &entry.name)?;
+                fill_file_info(di.file_info_mut(), entry.is_dir, entry.size, inner.created_time);
+                lock.write(&mut di)?;
             }
         }
         Ok(dir_buffer.read(marker, buffer))
@@ -305,21 +399,25 @@ impl FileSystemContext for VaultFs {
         replace_if_exists: bool,
     ) -> FspResult<()> {
         let mut inner = self.inner.lock().unwrap();
-        let (PathKind::File(from), PathKind::File(to)) =
-            (parse_path(file_name), parse_path(new_file_name))
-        else {
+        let from = key_of(file_name);
+        let to = key_of(new_file_name);
+        trace!("rename({from:?} -> {to:?}, replace={replace_if_exists})");
+        if from.is_empty() || to.is_empty() {
             return Err(STATUS_ACCESS_DENIED.into());
-        };
-        let data = inner
-            .store
-            .get(&from)
-            .map(<[u8]>::to_vec)
-            .ok_or::<FspError>(STATUS_OBJECT_NAME_NOT_FOUND.into())?;
-        if inner.store.get(&to).is_some() && !replace_if_exists {
-            return Err(STATUS_OBJECT_NAME_COLLISION.into());
         }
-        inner.store.remove(&from);
-        inner.store.put(to, data);
+        if !inner.store.exists(&from) {
+            return Err(STATUS_OBJECT_NAME_NOT_FOUND.into());
+        }
+        if inner.store.exists(&to) {
+            if !replace_if_exists || inner.store.is_dir(&to) {
+                return Err(STATUS_OBJECT_NAME_COLLISION.into());
+            }
+            inner.store.remove(&to);
+        }
+        inner.require_parent(&to)?;
+        if !inner.store.rename(&from, &to) {
+            return Err(STATUS_ACCESS_DENIED.into());
+        }
         inner.save()?;
         Ok(())
     }
@@ -330,9 +428,18 @@ impl FileSystemContext for VaultFs {
         _file_name: &U16CStr,
         _delete_file: bool,
     ) -> FspResult<()> {
+        let inner = self.inner.lock().unwrap();
         match context {
             Handle::File(_) => Ok(()),
-            Handle::Root(_) => Err(STATUS_ACCESS_DENIED.into()),
+            Handle::Dir(key, _) => {
+                if key.is_empty() {
+                    Err(STATUS_ACCESS_DENIED.into()) // корень не удаляем
+                } else if inner.store.dir_is_empty(key) {
+                    Ok(())
+                } else {
+                    Err(STATUS_DIRECTORY_NOT_EMPTY.into())
+                }
+            }
         }
     }
 
@@ -345,7 +452,7 @@ impl FileSystemContext for VaultFs {
     ) -> FspResult<()> {
         let mut inner = self.inner.lock().unwrap();
         let Handle::File(key) = context else {
-            return Err(STATUS_ACCESS_DENIED.into());
+            return Err(STATUS_FILE_IS_A_DIRECTORY.into());
         };
         let mut data = inner
             .store
@@ -390,10 +497,13 @@ impl FileSystemContext for VaultFs {
     ) -> FspResult<u32> {
         let mut inner = self.inner.lock().unwrap();
         let Handle::File(key) = context else {
-            return Err(STATUS_INVALID_PARAMETER.into());
+            return Err(STATUS_FILE_IS_A_DIRECTORY.into());
         };
-        let mut data =
-            inner.store.get(key).map(<[u8]>::to_vec).ok_or::<FspError>(STATUS_OBJECT_NAME_NOT_FOUND.into())?;
+        let mut data = inner
+            .store
+            .get(key)
+            .map(<[u8]>::to_vec)
+            .ok_or::<FspError>(STATUS_OBJECT_NAME_NOT_FOUND.into())?;
 
         let off = if write_to_eof { data.len() as u64 } else { offset };
 
@@ -427,7 +537,7 @@ impl FileSystemContext for VaultFs {
 
     fn get_volume_info(&self, out_volume_info: &mut VolumeInfo) -> FspResult<()> {
         let inner = self.inner.lock().unwrap();
-        let used: u64 = inner.store.list().iter().map(|(_, s)| *s).sum();
+        let used = inner.store.total_bytes();
         out_volume_info.total_size = self.total_size;
         out_volume_info.free_size = self.total_size.saturating_sub(used);
         out_volume_info.set_volume_label("PanicVault");
@@ -459,7 +569,8 @@ pub fn mount_vault(
     let total = volume.sector_count().saturating_mul(volume.sector_size() as u64);
 
     let now = now_filetime();
-    let fs = VaultFs { inner: Mutex::new(Inner { volume, store, created_time: now }), total_size: total };
+    let fs =
+        VaultFs { inner: Mutex::new(Inner { volume, store, created_time: now }), total_size: total };
 
     let mut vp = VolumeParams::new();
     vp.sector_size(sector_size as u16)
@@ -476,8 +587,8 @@ pub fn mount_vault(
         .flush_and_purge_on_cleanup(true)
         .filesystem_name("PanicVault");
 
-    let mut host = FileSystemHost::<VaultFs, CoarseGuard>::new(vp, fs)
-        .map_err(|e| format!("create fs: {e}"))?;
+    let mut host =
+        FileSystemHost::<VaultFs, CoarseGuard>::new(vp, fs).map_err(|e| format!("create fs: {e}"))?;
     host.mount(mount_point).map_err(|e| format!("mount: {e}"))?;
     host.start().map_err(|e| format!("start: {e}"))?;
     Ok(host)

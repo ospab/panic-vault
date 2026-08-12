@@ -25,7 +25,7 @@ pub use error::{Error, Result};
 pub use filebackend::FileBackend;
 pub use header::{Credential, Header, FORMAT_VERSION, MAGIC};
 pub use kdf::{KdfParams, KDF_ARGON2ID, PW_KEY_LEN};
-pub use store::VaultStore;
+pub use store::{file_name_of, normalize_path, parent_of, Entry, VaultStore};
 pub use keyslot::{
     AadContext, KeySlot, AEAD_AES256GCM, MASTER_KEY_LEN, NONCE_LEN, SALT_LEN, WRAPPED_LEN,
 };
