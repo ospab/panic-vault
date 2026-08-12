@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/pv-core", "crates/pv-app"]
+
+[workspace.package]
+edition = "2021"
+license = "GPL-3.0-or-later"
+authors = ["ospab"]
+repository = ""
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,20 @@
+[package]
+name = "pv-core"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Anti-Forensic Vault — чистое крипто-ядро (иерархия ключей headerless-тома)"
+
+[dependencies]
+argon2 = "0.5"
+aes-gcm = "0.10"
+aes = { version = "0.8", features = ["zeroize"] }
+xts-mode = "0.5"
+hkdf = "0.12"
+sha2 = "0.10"
+zeroize = { version = "1", features = ["derive"] }
+getrandom = "0.2"
+
+[dev-dependencies]
+hex = "0.4"
