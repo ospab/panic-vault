@@ -1,5 +1,7 @@
 /target
 **/*.rs.bk
+# генерируется tauri-build
+crates/pv-app/gen/schemas/
 # локальные заметки/секреты — никогда не коммитим
 *.header
 *.vault
