@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Panic Vault</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand"><span class="dot"></span> Panic Vault</div>
+      <div id="statusline" class="statusline">закрыто</div>
+    </header>
+
+    <main class="wrap">
+      <!-- ЗАКРЫТО -->
+      <section id="locked" class="card">
+        <div class="tabs">
+          <button class="tab active" data-tab="create">Создать</button>
+          <button class="tab" data-tab="open">Открыть</button>
+        </div>
+
+        <!-- Создать -->
+        <div id="tab-create" class="tabpane active">
+          <label>Файл контейнера (vault.bin)</label>
+          <div class="row">
+            <input id="c_vault" placeholder="…\vault.bin" />
+            <button class="ghost" data-pick="c_vault_save">Обзор…</button>
+          </div>
+
+          <label>Заголовок — на ДРУГОМ носителе</label>
+          <div class="row">
+            <input id="c_header" placeholder="…\vault.hdr" />
+            <button class="ghost" data-pick="c_header_save">Обзор…</button>
+          </div>
+          <div id="c_warn" class="warn hidden"></div>
+
+          <div class="grid2">
+            <div>
+              <label>Пароль</label>
+              <input id="c_pw" type="password" placeholder="сильный пароль" />
+            </div>
+            <div>
+              <label>Размер, МБ</label>
+              <input id="c_size" type="number" min="1" value="64" />
+            </div>
+          </div>
+
+          <button id="btn_create" class="primary">Создать хранилище</button>
+        </div>
+
+        <!-- Открыть -->
+        <div id="tab-open" class="tabpane">
+          <label>Файл контейнера (vault.bin)</label>
+          <div class="row">
+            <input id="o_vault" placeholder="…\vault.bin" />
+            <button class="ghost" data-pick="o_vault_open">Обзор…</button>
+          </div>
+
+          <label>Заголовок</label>
+          <div class="row">
+            <input id="o_header" placeholder="…\vault.hdr" />
+            <button class="ghost" data-pick="o_header_open">Обзор…</button>
+          </div>
+
+          <label>Пароль</label>
+          <input id="o_pw" type="password" placeholder="пароль" />
+
+          <button id="btn_open" class="primary">Открыть хранилище</button>
+        </div>
+      </section>
+
+      <!-- ОТКРЫТО -->
+      <section id="unlocked" class="card hidden">
+        <div class="vaultinfo">
+          <div><span class="muted">vault.bin:</span> <code id="u_vault"></code></div>
+          <div><span class="muted">заголовок:</span> <code id="u_header"></code></div>
+        </div>
+
+        <div class="filesbar">
+          <button id="btn_add" class="primary">Добавить файлы…</button>
+          <span id="u_count" class="muted"></span>
+        </div>
+
+        <div class="tablewrap">
+          <table>
+            <thead>
+              <tr><th>Имя</th><th class="right">Размер</th><th></th></tr>
+            </thead>
+            <tbody id="filelist"></tbody>
+          </table>
+          <div id="empty" class="empty hidden">Хранилище пусто</div>
+        </div>
+
+        <div class="bottombar">
+          <button id="btn_lock" class="ghost">Закрыть (замок)</button>
+          <button id="btn_panic" class="danger">ПАНИКА · сжечь заголовок</button>
+        </div>
+      </section>
+    </main>
+
+    <div id="toast" class="toast hidden"></div>
+    <script src="app.js"></script>
+  </body>
+</html>

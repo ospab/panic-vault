@@ -1,0 +1,149 @@
+:root {
+  --bg: #0f1116;
+  --card: #171a22;
+  --card2: #1e222c;
+  --line: #2a2f3a;
+  --text: #e6e8ee;
+  --muted: #8b93a4;
+  --accent: #5b8def;
+  --danger: #e04040;
+  --ok: #3fbf7f;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.5 "Segoe UI", system-ui, sans-serif;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 18px;
+  border-bottom: 1px solid var(--line);
+  background: #12141b;
+}
+.brand { font-weight: 700; letter-spacing: 0.3px; display: flex; align-items: center; gap: 9px; }
+.dot { width: 12px; height: 12px; border-radius: 50%; background: var(--danger); box-shadow: 0 0 10px var(--danger); }
+.statusline { color: var(--muted); font-size: 12px; }
+
+.wrap { max-width: 760px; margin: 26px auto; padding: 0 16px; }
+
+.card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 20px;
+}
+
+.tabs { display: flex; gap: 6px; margin-bottom: 18px; }
+.tab {
+  flex: 1;
+  padding: 9px;
+  background: var(--card2);
+  color: var(--muted);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.tab.active { color: var(--text); border-color: var(--accent); }
+
+.tabpane { display: none; }
+.tabpane.active { display: block; }
+
+label { display: block; margin: 12px 0 5px; color: var(--muted); font-size: 12px; }
+
+input {
+  width: 100%;
+  padding: 9px 11px;
+  background: var(--card2);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--text);
+  font: inherit;
+}
+input:focus { outline: none; border-color: var(--accent); }
+
+.row { display: flex; gap: 8px; }
+.row input { flex: 1; }
+.grid2 { display: grid; grid-template-columns: 1fr 140px; gap: 12px; }
+
+button { cursor: pointer; font: inherit; border-radius: 8px; }
+.primary {
+  width: 100%;
+  margin-top: 18px;
+  padding: 11px;
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  font-weight: 700;
+}
+.primary:hover { filter: brightness(1.08); }
+.ghost {
+  padding: 9px 13px;
+  background: var(--card2);
+  color: var(--text);
+  border: 1px solid var(--line);
+}
+.ghost:hover { border-color: var(--accent); }
+.danger {
+  padding: 11px 16px;
+  background: var(--danger);
+  color: #fff;
+  border: none;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+}
+.danger:hover { filter: brightness(1.1); }
+
+.warn {
+  margin-top: 8px;
+  padding: 8px 11px;
+  border-radius: 8px;
+  background: rgba(224, 64, 64, 0.12);
+  border: 1px solid rgba(224, 64, 64, 0.4);
+  color: #f0a3a3;
+  font-size: 12px;
+}
+
+.vaultinfo { display: grid; gap: 4px; margin-bottom: 16px; font-size: 12px; }
+.vaultinfo code { color: var(--text); word-break: break-all; }
+.muted { color: var(--muted); }
+
+.filesbar { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.filesbar .primary { width: auto; margin: 0; padding: 9px 14px; }
+
+.tablewrap { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 9px 12px; border-bottom: 1px solid var(--line); }
+th { color: var(--muted); font-size: 12px; font-weight: 600; }
+tr:last-child td { border-bottom: none; }
+.right { text-align: right; }
+td.actions { text-align: right; white-space: nowrap; }
+td.actions button { margin-left: 6px; padding: 5px 9px; font-size: 12px; }
+.empty { padding: 22px; text-align: center; color: var(--muted); }
+
+.bottombar { display: flex; justify-content: space-between; gap: 10px; margin-top: 20px; }
+
+.hidden { display: none !important; }
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: 26px;
+  transform: translateX(-50%);
+  padding: 11px 18px;
+  border-radius: 9px;
+  background: #2a2f3a;
+  border: 1px solid var(--line);
+  color: var(--text);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+  max-width: 80vw;
+}
+.toast.ok { border-color: var(--ok); }
+.toast.err { border-color: var(--danger); }
