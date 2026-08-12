@@ -6,3 +6,6 @@ crates/pv-app/gen/schemas/
 *.header
 *.vault
 scratch/
+
+# ключи издателя лицензий — приватный ключ НИКОГДА не коммитим
+.keys/

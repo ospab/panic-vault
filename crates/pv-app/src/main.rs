@@ -10,6 +10,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::process::{Child, Command, Stdio};
 
 use serde::Serialize;
 use tauri::State;
@@ -33,6 +34,7 @@ struct VaultSession {
 #[derive(Default)]
 struct AppState {
     session: Mutex<Option<VaultSession>>,
+    mount: Mutex<Option<Child>>,
 }
 
 #[derive(Serialize)]
@@ -51,6 +53,51 @@ struct Status {
 
 fn err<T: std::fmt::Display>(x: T) -> String {
     x.to_string()
+}
+
+// --- Лицензирование ---
+//
+// Политика (осознанная): пробный период и лицензия ограничивают ТОЛЬКО создание новых
+// хранилищ и монтирование диска. Открытие существующего тома, чтение и извлечение файлов
+// доступны ВСЕГДА — пользователя нельзя отрезать от его собственных данных из-за срока
+// лицензии. Иначе истёкший триал = потеря доступа к данным, что для vault недопустимо.
+
+/// Проверка платной функции; отдаёт понятную фронтенду ошибку.
+fn require_paid(action: &str) -> Result<(), String> {
+    let st = pv_license::status();
+    if st.allows_paid_features() {
+        return Ok(());
+    }
+    let reason = match st {
+        pv_license::Status::Expired { reason } => reason,
+        _ => "Лицензия недействительна".into(),
+    };
+    Err(format!(
+        "{reason}. {action} доступно по лицензии; открытие существующих хранилищ и \
+         извлечение файлов остаются бесплатными."
+    ))
+}
+
+#[tauri::command]
+fn license_status() -> pv_license::Status {
+    pv_license::status()
+}
+
+#[tauri::command]
+fn license_machine_id() -> String {
+    pv_license::machine_id()
+}
+
+#[tauri::command]
+fn license_activate(key: String) -> Result<pv_license::Status, String> {
+    pv_license::activate(&key)?;
+    Ok(pv_license::status())
+}
+
+#[tauri::command]
+fn license_deactivate() -> Result<pv_license::Status, String> {
+    pv_license::deactivate()?;
+    Ok(pv_license::status())
 }
 
 // --- Нативные диалоги выбора пути (rfd, из Rust) ---
@@ -105,6 +152,7 @@ fn create_vault(
     password: String,
     size_mb: u64,
 ) -> Result<(), String> {
+    require_paid("Создание нового хранилища")?;
     if password.is_empty() {
         return Err("Пустой пароль".into());
     }
@@ -259,6 +307,97 @@ fn status(state: State<'_, AppState>) -> Status {
     }
 }
 
+#[tauri::command]
+fn mount_drive(
+    state: State<'_, AppState>,
+    vault_path: String, header_path: String, password: String, drive: String,
+) -> Result<(), String> {
+    require_paid("Монтирование диска")?;
+    *state.session.lock().unwrap() = None;
+
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?
+        .with_file_name("pv-mount.exe");
+
+    let mut cmd = Command::new(&exe);
+    cmd.args(["mount", &vault_path, &header_path, &password, &drive])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start pv-mount: {e}"))?;
+
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    if let Ok(Some(code)) = child.try_wait() {
+        let mut err = String::new();
+        if let Some(mut se) = child.stderr.take() {
+            use std::io::Read; let _ = se.read_to_string(&mut err);
+        }
+        return Err(if err.is_empty() { format!("mount failed ({code})") } else { err.trim().into() });
+    }
+    *state.mount.lock().unwrap() = Some(child);
+    Ok(())
+}
+
+#[tauri::command]
+fn unmount_drive(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(mut c) = state.mount.lock().unwrap().take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn is_mounted(state: State<'_, AppState>) -> bool {
+    let mut g = state.mount.lock().unwrap();
+    g.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
+}
+
+#[tauri::command]
+fn open_explorer(drive: String) -> Result<(), String> {
+    Command::new("explorer")
+        .arg(&drive)
+        .spawn()
+        .map_err(|e| format!("failed to open explorer: {}", e))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn panic_burn_mounted(state: State<'_, AppState>, header_path: String) -> Result<(), String> {
+    if let Some(mut c) = state.mount.lock().unwrap().take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    if let Ok(meta) = fs::metadata(&header_path) {
+        let mut junk = vec![0u8; meta.len() as usize];
+        if getrandom::getrandom(&mut junk).is_ok() {
+            let _ = fs::write(&header_path, &junk);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn settings_change(
+    state: State<'_, AppState>,
+    vault_path: String,
+    header_path: String,
+    old_pw: String,
+    new_pw: String,
+    new_size_mb: u64,
+) -> Result<(), String> {
+    // This is a stub backend implementation.
+    // Changing credentials requires exposing `Header::change_credentials` in `pv-core`.
+    // Resizing requires truncating/extending the underlying file in `pv-core`.
+    return Err("Backend Error: Vault settings (changing password/resizing) are not yet implemented in pv-core.".to_string());
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -276,7 +415,17 @@ fn main() {
             add_files,
             extract_file,
             remove_file,
-            status
+            status,
+            mount_drive,
+            unmount_drive,
+            is_mounted,
+            open_explorer,
+            panic_burn_mounted,
+            settings_change,
+            license_status,
+            license_machine_id,
+            license_activate,
+            license_deactivate
         ])
         .run(tauri::generate_context!())
         .expect("error while running Panic Vault");

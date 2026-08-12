@@ -1,200 +1,644 @@
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
 
-let toastTimer = null;
-function toast(msg, kind) {
-  const t = $("toast");
-  t.textContent = msg;
-  t.className = "toast " + (kind || "");
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => t.classList.add("hidden"), 3600);
+window.togglePassword = function(btn) {
+    const input = btn.previousElementSibling;
+    const eyeOn = btn.querySelector('.eye-on');
+    const eyeOff = btn.querySelector('.eye-off');
+    
+    if (input.type === 'password') {
+        input.type = 'text';
+        eyeOn.classList.add('hidden');
+        eyeOff.classList.remove('hidden');
+    } else {
+        input.type = 'password';
+        eyeOn.classList.remove('hidden');
+        eyeOff.classList.add('hidden');
+    }
+};
+
+function onEnter(id, callback) {
+    const el = $(id);
+    if (el) {
+        el.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") callback(e);
+        });
+    }
 }
+
+// Map enter keys for progression
+document.addEventListener("DOMContentLoaded", () => {
+    onEnter("c_vault", () => $("btn-next-c-header")?.click());
+    onEnter("c_header", () => $("btn-next-c-pw")?.click());
+    onEnter("c_pw", () => $("btn_create")?.click());
+    
+    onEnter("o_vault", () => $("btn-next-o-header")?.click());
+    onEnter("o_header", () => $("btn-next-o-pw")?.click());
+    onEnter("o_pw", () => $("btn_open")?.click());
+    
+    onEnter("modal-input", () => $("modal-ok")?.click());
+    
+    onEnter("set_old_pw", () => $("set_new_pw")?.focus());
+    onEnter("set_new_pw", () => $("btn_settings_save")?.click());
+});
 
 function driveOf(p) {
-  const m = /^([A-Za-z]):/.exec(p || "");
-  return m ? m[1].toUpperCase() : null;
+    const m = /^([A-Za-z]):/.exec(p || "");
+    return m ? m[1].toUpperCase() : null;
 }
+
+function formatSize(n) {
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+    return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+
+function escapeHtml(s) {
+    return s.replace(/[&<>"']/g, (c) =>
+        ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
+    );
+}
+
+function showToast(message, type = "info") {
+    const container = $("toast-container");
+    const toast = document.createElement("div");
+    toast.className = `toast toast-${type}`;
+    toast.textContent = message;
+    container.appendChild(toast);
+    setTimeout(() => {
+        toast.classList.add("hiding");
+        setTimeout(() => toast.remove(), 300);
+    }, 3000);
+}
+
+function showLoading() {
+    $("loading-overlay").classList.remove("hidden");
+}
+
+function hideLoading() {
+    $("loading-overlay").classList.add("hidden");
+}
+
+function showModal(title, body, okText = "OK", showCancel = false) {
+    return new Promise((resolve) => {
+        $("modal-title").textContent = title;
+        $("modal-body").textContent = body;
+        $("modal-ok").textContent = okText;
+        
+        if (showCancel) {
+            $("modal-cancel").classList.remove("hidden");
+        } else {
+            $("modal-cancel").classList.add("hidden");
+        }
+        
+        $("modal-input-container").classList.add("hidden");
+        $("modal-overlay").classList.remove("hidden");
+        
+        const cleanup = () => {
+            $("modal-ok").removeEventListener("click", onOk);
+            $("modal-cancel").removeEventListener("click", onCancel);
+            $("modal-overlay").classList.add("hidden");
+        };
+        
+        const onOk = () => { cleanup(); resolve(true); };
+        const onCancel = () => { cleanup(); resolve(false); };
+        
+        $("modal-ok").addEventListener("click", onOk);
+        $("modal-cancel").addEventListener("click", onCancel);
+    });
+}
+
+function showPromptModal(title, body) {
+    return new Promise((resolve) => {
+        $("modal-title").textContent = title;
+        $("modal-body").textContent = body;
+        $("modal-ok").textContent = "Confirm";
+        $("modal-cancel").textContent = "Cancel";
+        
+        $("modal-cancel").classList.remove("hidden");
+        $("modal-input-container").classList.remove("hidden");
+        $("modal-input").value = "";
+        $("modal-overlay").classList.remove("hidden");
+        
+        $("modal-input").focus();
+
+        const cleanup = () => {
+            $("modal-ok").removeEventListener("click", onOk);
+            $("modal-cancel").removeEventListener("click", onCancel);
+            $("modal-overlay").classList.add("hidden");
+            $("modal-input-container").classList.add("hidden");
+        };
+        
+        const onOk = () => {
+            cleanup();
+            resolve($("modal-input").value);
+        };
+        
+        const onCancel = () => {
+            cleanup();
+            resolve(null);
+        };
+        
+        $("modal-ok").addEventListener("click", onOk);
+        $("modal-cancel").addEventListener("click", onCancel);
+    });
+}
+
+function showStep(stepId) {
+    document.querySelectorAll(".step").forEach(s => s.classList.add("hidden"));
+    document.querySelectorAll(".view").forEach(v => v.classList.add("hidden"));
+    
+    if (stepId.startsWith("view-")) {
+        $(stepId).classList.remove("hidden");
+        $("flow-container").classList.add("hidden");
+    } else {
+        $("flow-container").classList.remove("hidden");
+        $(stepId).classList.remove("hidden");
+    }
+}
+
+document.querySelectorAll("[data-back]").forEach(btn => {
+    btn.addEventListener("click", () => {
+        showStep(btn.dataset.back);
+    });
+});
+
+// --- License (backed by pv-license: offline Ed25519 verification) ---
+
+async function refreshLicense() {
+    try {
+        const st = await invoke("license_status");
+        const el = $("trial-status");
+        if (st.state === "licensed") {
+            el.textContent = `Licensed to ${st.licensee} (${st.edition})`;
+        } else if (st.state === "trial") {
+            el.textContent = `Trial: ${st.days_left}d ${st.hours_left}h left`;
+        } else {
+            el.textContent = st.reason;
+        }
+        $("machine-id").textContent = await invoke("license_machine_id");
+        return st;
+    } catch (e) {
+        $("trial-status").textContent = String(e);
+        return null;
+    }
+}
+
+$("btn-continue-trial").addEventListener("click", () => showStep("step-action-select"));
+$("btn-activate").addEventListener("click", async () => {
+    const key = $("license-key").value.trim();
+    if (!key) return showToast("Enter a license key", "err");
+    try {
+        const st = await invoke("license_activate", { key });
+        $("license-key").value = "";
+        showToast(`Activated: ${st.licensee}`, "ok");
+        await refreshLicense();
+        showStep("step-action-select");
+    } catch (e) {
+        showToast(String(e), "err");
+    }
+});
+
+$("card-open").addEventListener("click", () => showStep("step-open-vault"));
+$("card-create").addEventListener("click", () => showStep("step-create-vault"));
+
+$("btn-next-o-header").addEventListener("click", () => {
+    if (!$("o_vault").value) return showToast("Select a vault file first", "err");
+    showStep("step-open-header");
+});
+$("btn-next-o-pw").addEventListener("click", () => {
+    if (!$("o_header").value) return showToast("Select a header file first", "err");
+    showStep("step-open-pw");
+});
+
+$("btn-next-c-header").addEventListener("click", () => {
+    if (!$("c_vault").value) return showToast("Select a destination for vault", "err");
+    showStep("step-create-header");
+});
+$("btn-next-c-pw").addEventListener("click", () => {
+    if (!$("c_header").value) return showToast("Select a destination for header", "err");
+    showStep("step-create-pw");
+});
 
 function checkSameDrive() {
-  const v = driveOf($("c_vault").value);
-  const h = driveOf($("c_header").value);
-  const warn = $("c_warn");
-  if (v && h && v === h) {
-    warn.textContent =
-      "vault.bin и заголовок на одном диске (" + v + ":) — разделение обнуляется, " +
-      "остаётся только защита паролем. Смысл anti-forensic теряется.";
-    warn.classList.remove("hidden");
-  } else {
-    warn.classList.add("hidden");
-  }
-}
-
-// --- Табы ---
-document.querySelectorAll(".tab").forEach((tab) => {
-  tab.addEventListener("click", () => {
-    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-    document.querySelectorAll(".tabpane").forEach((p) => p.classList.remove("active"));
-    tab.classList.add("active");
-    $("tab-" + tab.dataset.tab).classList.add("active");
-  });
-});
-
-// --- Кнопки «Обзор…» ---
-const pickers = {
-  c_vault_save: async () => setVal("c_vault", await invoke("pick_save_vault")),
-  c_header_save: async () => setVal("c_header", await invoke("pick_save_header")),
-  o_vault_open: async () =>
-    setVal("o_vault", await invoke("pick_open_file", { title: "Выберите vault.bin" })),
-  o_header_open: async () =>
-    setVal("o_header", await invoke("pick_open_file", { title: "Выберите заголовок" })),
-};
-document.querySelectorAll("[data-pick]").forEach((b) => {
-  b.addEventListener("click", () => pickers[b.dataset.pick]());
-});
-function setVal(id, val) {
-  if (val) {
-    $(id).value = val;
-    checkSameDrive();
-  }
+    const v = driveOf($("c_vault").value);
+    const h = driveOf($("c_header").value);
+    const warn = $("c_warn");
+    if (v && h && v === h) {
+        warn.classList.remove("hidden");
+    } else {
+        warn.classList.add("hidden");
+    }
 }
 $("c_vault").addEventListener("input", checkSameDrive);
 $("c_header").addEventListener("input", checkSameDrive);
 
-// --- Создать ---
+$("c_pw").addEventListener("input", (e) => {
+    const pw = e.target.value;
+    const bar = $("password-strength-bar");
+    if (!pw) {
+        bar.style.width = "0%";
+        bar.style.backgroundColor = "transparent";
+        return;
+    }
+    let score = 0;
+    if (pw.length > 5) score++;
+    if (pw.length > 9) score++;
+    if (/[A-Z]/.test(pw)) score++;
+    if (/[0-9]/.test(pw)) score++;
+    if (/[^A-Za-z0-9]/.test(pw)) score++;
+
+    let pct = "20%";
+    let color = "var(--danger-color)";
+    if (score === 2) { pct = "40%"; color = "#fb8c00"; }
+    else if (score === 3) { pct = "60%"; color = "#fdd835"; }
+    else if (score === 4) { pct = "80%"; color = "#7cb342"; }
+    else if (score >= 5) { pct = "100%"; color = "var(--success-color)"; }
+    
+    bar.style.width = pct;
+    bar.style.backgroundColor = color;
+});
+
+const pickers = {
+    c_vault_save: async () => setVal("c_vault", await invoke("pick_save_vault")),
+    c_header_save: async () => setVal("c_header", await invoke("pick_save_header")),
+    o_vault_open: async () => setVal("o_vault", await invoke("pick_open_file", { title: "Select vault.bin" })),
+    o_header_open: async () => setVal("o_header", await invoke("pick_open_file", { title: "Select header" })),
+};
+
+const RECENT_KEY = "pv_recent_vaults";
+
+function saveRecentVault(vaultPath, headerPath) {
+    if (!vaultPath || !headerPath) return;
+    let recents = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+    recents = recents.filter(r => r.vault !== vaultPath || r.header !== headerPath);
+    recents.unshift({ vault: vaultPath, header: headerPath, name: vaultPath.split(/[\\/]/).pop() });
+    if (recents.length > 5) recents.pop();
+    localStorage.setItem(RECENT_KEY, JSON.stringify(recents));
+    renderRecentVaults();
+}
+
+function renderRecentVaults() {
+    const recents = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
+    const container = $("recent-vaults-container");
+    const list = $("recent-vaults-list");
+    
+    if (recents.length === 0) {
+        if (container) container.classList.add("hidden");
+        return;
+    }
+    
+    if (container) container.classList.remove("hidden");
+    if (list) list.innerHTML = "";
+    
+    recents.forEach(r => {
+        const item = document.createElement("div");
+        item.className = "recent-vault-item";
+        item.innerHTML = `
+            <div style="flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
+                <div style="font-weight: 500; color: var(--text-primary); margin-bottom: 2px;">${escapeHtml(r.name)}</div>
+                <div style="font-size: 12px; color: var(--text-muted);">${escapeHtml(r.vault)}</div>
+            </div>
+            <button class="btn btn-secondary" style="padding: 6px 12px; font-size: 13px;">Open</button>
+        `;
+        item.querySelector("button").addEventListener("click", () => {
+            $("o_vault").value = r.vault;
+            $("o_header").value = r.header;
+            $("o_pw").value = "";
+            showStep("step-open-pw");
+        });
+        list.appendChild(item);
+    });
+}
+
+document.querySelectorAll("[data-pick]").forEach((b) => {
+    b.addEventListener("click", () => pickers[b.dataset.pick]());
+});
+
+function setVal(id, val) {
+    if (val) {
+        $(id).value = val;
+        checkSameDrive();
+    }
+}
+
 $("btn_create").addEventListener("click", async () => {
-  try {
-    await invoke("create_vault", {
-      vaultPath: $("c_vault").value,
-      headerPath: $("c_header").value,
-      password: $("c_pw").value,
-      sizeMb: parseInt($("c_size").value, 10) || 0,
-    });
-    $("c_pw").value = "";
-    toast("Хранилище создано", "ok");
-    await refresh();
-  } catch (e) {
-    toast(String(e), "err");
-  }
+    try {
+        showLoading();
+        currentPassword = $("c_pw").value;
+        await invoke("create_vault", {
+            vaultPath: $("c_vault").value,
+            headerPath: $("c_header").value,
+            password: $("c_pw").value,
+            sizeMb: parseInt($("c_size").value, 10) || 0,
+        });
+        $("c_pw").value = "";
+        saveRecentVault($("c_vault").value, $("c_header").value);
+        showToast("Vault created successfully");
+        await checkAppState();
+    } catch (e) {
+        showToast(String(e), "err");
+    } finally {
+        hideLoading();
+    }
 });
 
-// --- Открыть ---
-$("btn_open").addEventListener("click", async () => {
-  try {
-    await invoke("open_vault", {
-      vaultPath: $("o_vault").value,
-      headerPath: $("o_header").value,
-      password: $("o_pw").value,
-    });
-    $("o_pw").value = "";
-    toast("Хранилище открыто", "ok");
-    await refresh();
-  } catch (e) {
-    toast(String(e), "err");
-  }
+// Shared state to know if we are mounted
+let isVaultMounted = false;
+let currentPassword = "";
+
+$("btn_mount_ws")?.addEventListener("click", async () => {
+    try {
+        // Since we are unlocking in app, the header and vault paths are available via the UI spans, 
+        // but we don't have the password anymore.
+        // Wait, mount_drive requires password! 
+        // If we want to mount from in-app, we MUST ask for password again, OR we can store it temporarily.
+        // Let's ask for the password to mount using our custom modal!
+        let pw = currentPassword;
+        if (!pw) {
+            pw = await showPromptModal(
+                "Mount Drive",
+                "Please re-enter your password to authorize mounting the drive:"
+            );
+        }
+        
+        if (!pw) {
+            return;
+        }
+
+        showLoading();
+        await invoke("mount_drive", {
+            vaultPath: $("u_vault").textContent,
+            headerPath: $("u_header").textContent,
+            password: pw,
+            drive: $("ws_drive").value,
+        });
+        showToast("Vault mounted on drive " + $("ws_drive").value, "ok");
+        await checkAppState();
+    } catch (e) {
+        showToast(String(e), "err");
+    } finally {
+        hideLoading();
+    }
 });
 
-// --- Добавить файлы ---
-$("btn_add").addEventListener("click", async () => {
-  try {
-    const paths = await invoke("pick_files");
-    if (!paths || paths.length === 0) return;
-    await invoke("add_files", { paths });
-    toast(paths.length + " файл(ов) добавлено", "ok");
-    await loadFiles();
-  } catch (e) {
-    toast(String(e), "err");
-  }
+$("btn_unmount_ws")?.addEventListener("click", async () => {
+    try {
+        showLoading();
+        await invoke("unmount_drive");
+        
+        // Re-open in app seamlessly!
+        if (currentPassword && $("u_vault").textContent && $("u_header").textContent) {
+            try {
+                await invoke("open_vault", {
+                    vaultPath: $("u_vault").textContent,
+                    headerPath: $("u_header").textContent,
+                    password: currentPassword
+                });
+                showToast("Vault returned to App", "ok");
+            } catch(e) {
+                showToast("Failed to re-open vault in app: " + e, "err");
+            }
+        }
+        
+        await checkAppState();
+    } catch (e) {
+        showToast(String(e), "err");
+    } finally {
+        hideLoading();
+    }
 });
 
-// --- Закрыть ---
+$("btn_open_explorer_ws")?.addEventListener("click", async () => {
+    const drive = $("ws_mounted_drive").textContent;
+    await invoke("open_explorer", { drive }).catch(e => showToast(String(e), "err"));
+});
+
 $("btn_lock").addEventListener("click", async () => {
-  await invoke("lock_vault");
-  toast("Закрыто, ключи очищены", "ok");
-  await refresh();
+    currentPassword = "";
+    if (isVaultMounted) {
+        await invoke("unmount_drive");
+        showToast("Unmounted and Locked", "ok");
+    } else {
+        await invoke("lock_vault");
+        showToast("Vault locked", "ok");
+    }
+    await checkAppState();
 });
 
-// --- Паника ---
 $("btn_panic").addEventListener("click", async () => {
-  if (!confirm("СЖЕЧЬ заголовок? Данные станут недоступны без него. Действие необратимо.")) return;
-  await invoke("panic_burn");
-  toast("Заголовок уничтожен, сессия убита", "err");
-  await refresh();
+    const confirmed = await showModal(
+        "Critical Action", 
+        "Are you sure you want to BURN the header? Data will be permanently inaccessible without it. This action is irreversible.", 
+        "Burn Header", 
+        true
+    );
+    if (!confirmed) return;
+    
+    currentPassword = "";
+    try {
+        showLoading();
+        if (isVaultMounted) {
+            await invoke("panic_burn_mounted", { headerPath: $("u_header").textContent });
+        } else {
+            await invoke("panic_burn");
+        }
+        showToast("Header destroyed, session killed", "err");
+        await checkAppState();
+    } catch (e) {
+        showToast(String(e), "err");
+    } finally {
+        hideLoading();
+    }
 });
 
-// --- Список файлов ---
+$("btn_settings")?.addEventListener("click", () => {
+    $("set_old_pw").value = "";
+    $("set_new_pw").value = "";
+    $("set_new_size").value = "";
+    $("settings-overlay").classList.remove("hidden");
+});
+
+$("btn_settings_close")?.addEventListener("click", () => {
+    $("settings-overlay").classList.add("hidden");
+});
+
+$("btn_settings_save")?.addEventListener("click", async () => {
+    try {
+        showLoading();
+        await invoke("settings_change", {
+            vaultPath: $("u_vault").textContent,
+            headerPath: $("u_header").textContent,
+            oldPw: $("set_old_pw").value,
+            newPw: $("set_new_pw").value,
+            newSizeMb: parseInt($("set_new_size").value, 10) || 0
+        });
+        showToast("Settings updated successfully", "ok");
+        $("settings-overlay").classList.add("hidden");
+    } catch (e) {
+        showToast(String(e), "err");
+    } finally {
+        hideLoading();
+    }
+});
+
+$("btn_open").addEventListener("click", async () => {
+    try {
+        showLoading();
+        currentPassword = $("o_pw").value;
+        await invoke("open_vault", {
+            vaultPath: $("o_vault").value,
+            headerPath: $("o_header").value,
+            password: $("o_pw").value,
+        });
+        
+        saveRecentVault($("o_vault").value, $("o_header").value);
+        $("o_pw").value = "";
+        await checkAppState();
+    } catch (e) {
+        showToast(String(e), "err");
+    } finally {
+        hideLoading();
+    }
+});
+
+$("btn_add").addEventListener("click", async () => {
+    try {
+        const paths = await invoke("pick_files");
+        if (paths && paths.length > 0) {
+            showLoading();
+            await invoke("add_files", { paths });
+            await loadFiles();
+            showToast("Files added successfully", "ok");
+        }
+    } catch (e) {
+        showToast(String(e), "err");
+    } finally {
+        hideLoading();
+    }
+});
+
 async function loadFiles() {
-  const files = await invoke("list_files");
-  const tbody = $("filelist");
-  tbody.innerHTML = "";
-  $("empty").classList.toggle("hidden", files.length > 0);
-  $("u_count").textContent = files.length + " файл(ов)";
-  for (const f of files) {
-    const tr = document.createElement("tr");
-    tr.innerHTML =
-      `<td>${escapeHtml(f.name)}</td>` +
-      `<td class="right">${fmtSize(f.size)}</td>` +
-      `<td class="actions"></td>`;
-    const actions = tr.querySelector(".actions");
-
-    const ex = document.createElement("button");
-    ex.className = "ghost";
-    ex.textContent = "Извлечь";
-    ex.onclick = () => extract(f.name);
-    actions.appendChild(ex);
-
-    const del = document.createElement("button");
-    del.className = "ghost";
-    del.textContent = "Удалить";
-    del.onclick = () => remove(f.name);
-    actions.appendChild(del);
-
-    tbody.appendChild(tr);
-  }
+    const files = await invoke("list_files");
+    const tbody = $("filelist");
+    tbody.innerHTML = "";
+    
+    if (files.length === 0) {
+        $("empty-state").classList.remove("hidden");
+        $("file-table-elem").classList.add("hidden");
+    } else {
+        $("empty-state").classList.add("hidden");
+        $("file-table-elem").classList.remove("hidden");
+    }
+    
+    $("u_count").textContent = `${files.length} items`;
+    
+    for (const f of files) {
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+            <td>${escapeHtml(f.name)}</td>
+            <td class="text-right">${formatSize(f.size)}</td>
+            <td class="file-actions"></td>
+        `;
+        
+        const actions = tr.querySelector(".file-actions");
+        
+        const btnExtract = document.createElement("button");
+        btnExtract.className = "btn btn-secondary";
+        btnExtract.textContent = "Extract";
+        btnExtract.onclick = () => extract(f.name);
+        actions.appendChild(btnExtract);
+        
+        const btnDel = document.createElement("button");
+        btnDel.className = "btn btn-secondary";
+        btnDel.textContent = "Remove";
+        btnDel.onclick = () => removeFile(f.name);
+        actions.appendChild(btnDel);
+        
+        tbody.appendChild(tr);
+    }
 }
 
 async function extract(name) {
-  try {
-    const dir = await invoke("pick_dest_dir");
-    if (!dir) return;
-    const out = await invoke("extract_file", { name, destDir: dir });
-    toast("Извлечено: " + out, "ok");
-  } catch (e) {
-    toast(String(e), "err");
-  }
+    try {
+        const dir = await invoke("pick_dest_dir");
+        if (!dir) return;
+        const out = await invoke("extract_file", { name, destDir: dir });
+        showToast(`Extracted to: ${out}`);
+    } catch (e) {
+        showToast(String(e), "err");
+    }
 }
 
-async function remove(name) {
-  if (!confirm("Удалить «" + name + "» из хранилища?")) return;
-  try {
-    await invoke("remove_file", { name });
-    await loadFiles();
-  } catch (e) {
-    toast(String(e), "err");
-  }
+async function removeFile(name) {
+    const confirmed = await showModal(
+        "Remove File", 
+        `Are you sure you want to remove "${name}" from the vault?`, 
+        "Remove", 
+        true
+    );
+    if (!confirmed) return;
+    
+    try {
+        await invoke("remove_file", { name });
+        await loadFiles();
+    } catch (e) {
+        showToast(String(e), "err");
+    }
 }
 
-// --- Обновление состояния ---
-async function refresh() {
-  const st = await invoke("status");
-  $("statusline").textContent = st.open ? "открыто" : "закрыто";
-  $("locked").classList.toggle("hidden", st.open);
-  $("unlocked").classList.toggle("hidden", !st.open);
-  if (st.open) {
-    $("u_vault").textContent = st.vault_path;
-    $("u_header").textContent = st.header_path;
-    await loadFiles();
-  }
+
+async function checkAppState() {
+    try {
+        const mounted = await invoke("is_mounted").catch(() => false);
+        isVaultMounted = mounted;
+        
+        const st = await invoke("status").catch(() => null);
+
+        // We combine the view: if mounted OR open in app, we show view-unlocked
+        if (mounted || (st && st.open)) {
+            showStep("view-unlocked");
+            
+            $("statusline").textContent = mounted ? "Mounted" : "Unlocked";
+            $("statusline").style.color = "var(--success-color)";
+            
+            // Populate vault/header from either source
+            if (st && st.open) {
+                $("u_vault").textContent = st.vault_path;
+                $("u_header").textContent = st.header_path;
+            } else {
+                // If the app restarted and we only know it's mounted, we might not have paths.
+                if (!$("u_vault").textContent) {
+                    $("u_vault").textContent = $("o_vault").value || "Unknown (Mounted)";
+                    $("u_header").textContent = $("o_header").value || "Unknown (Mounted)";
+                }
+            }
+
+            if (mounted) {
+                $("ws_files").classList.add("hidden");
+                $("ws_mounted").classList.remove("hidden");
+                $("ws_mounted").style.display = "flex";
+                if ($("ws_drive").value) {
+                    $("ws_mounted_drive").textContent = $("ws_drive").value;
+                }
+            } else {
+                $("ws_files").classList.remove("hidden");
+                $("ws_mounted").classList.add("hidden");
+                $("ws_mounted").style.display = "none";
+                await loadFiles();
+            }
+        } else {
+            $("statusline").textContent = "Locked";
+            $("statusline").style.color = "var(--text-secondary)";
+            showStep("step-action-select");
+        }
+    } catch (e) {
+        console.error("Failed to check status", e);
+    }
 }
 
-function fmtSize(n) {
-  if (n < 1024) return n + " Б";
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " КБ";
-  return (n / 1024 / 1024).toFixed(1) + " МБ";
-}
-function escapeHtml(s) {
-  return s.replace(/[&<>"']/g, (c) =>
-    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
-  );
-}
-
-refresh();
+document.addEventListener("DOMContentLoaded", () => {
+    renderRecentVaults();
+    showStep("step-license");
+    refreshLicense();
+});

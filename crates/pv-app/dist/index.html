@@ -1,105 +1,304 @@
-<!doctype html>
-<html lang="ru">
-  <head>
+<!DOCTYPE html>
+<html lang="en">
+<head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Panic Vault</title>
     <link rel="stylesheet" href="style.css" />
-  </head>
-  <body>
-    <header class="topbar">
-      <div class="brand"><span class="dot"></span> Panic Vault</div>
-      <div id="statusline" class="statusline">закрыто</div>
-    </header>
+</head>
+<body>
+    <div data-tauri-drag-region class="titlebar">
+        <div class="titlebar-title">Panic Vault</div>
+        <div id="statusline" class="statusline">Locked</div>
+    </div>
 
-    <main class="wrap">
-      <!-- ЗАКРЫТО -->
-      <section id="locked" class="card">
-        <div class="tabs">
-          <button class="tab active" data-tab="create">Создать</button>
-          <button class="tab" data-tab="open">Открыть</button>
-        </div>
-
-        <!-- Создать -->
-        <div id="tab-create" class="tabpane active">
-          <label>Файл контейнера (vault.bin)</label>
-          <div class="row">
-            <input id="c_vault" placeholder="…\vault.bin" />
-            <button class="ghost" data-pick="c_vault_save">Обзор…</button>
-          </div>
-
-          <label>Заголовок — на ДРУГОМ носителе</label>
-          <div class="row">
-            <input id="c_header" placeholder="…\vault.hdr" />
-            <button class="ghost" data-pick="c_header_save">Обзор…</button>
-          </div>
-          <div id="c_warn" class="warn hidden"></div>
-
-          <div class="grid2">
-            <div>
-              <label>Пароль</label>
-              <input id="c_pw" type="password" placeholder="сильный пароль" />
+    <div id="modal-overlay" class="modal-overlay hidden">
+        <div class="modal">
+            <h3 id="modal-title"></h3>
+            <p id="modal-body" style="margin: 16px 0; color: var(--text-secondary); line-height: 1.5;"></p>
+            <div id="modal-input-container" class="form-group-large hidden" style="margin-bottom: 24px;">
+                <div class="password-wrapper">
+                    <input id="modal-input" class="input-large" type="password" placeholder="Password" />
+                    <button type="button" class="btn-eye" tabindex="-1" onclick="togglePassword(this)">
+                        <svg class="eye-on" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                        <svg class="eye-off hidden" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>
+                    </button>
+                </div>
             </div>
-            <div>
-              <label>Размер, МБ</label>
-              <input id="c_size" type="number" min="1" value="64" />
+            <div class="modal-actions">
+                <button id="modal-cancel" class="btn btn-secondary hidden">Cancel</button>
+                <button id="modal-ok" class="btn btn-primary">OK</button>
             </div>
-          </div>
+        </div>
+    </div>
 
-          <button id="btn_create" class="primary">Создать хранилище</button>
+    <div id="settings-overlay" class="modal-overlay hidden">
+        <div class="modal">
+            <h3 style="margin-bottom: 24px; font-size: 24px;">Vault Settings</h3>
+            
+            <div class="form-group">
+                <label>Credentials</label>
+                <div class="password-wrapper" style="margin-bottom: 8px;">
+                    <input id="set_old_pw" class="input-large" type="password" placeholder="Current password" />
+                    <button type="button" class="btn-eye" tabindex="-1" onclick="togglePassword(this)">
+                        <svg class="eye-on" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                        <svg class="eye-off hidden" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>
+                    </button>
+                </div>
+                <div class="password-wrapper">
+                    <input id="set_new_pw" class="input-large" type="password" placeholder="New password" />
+                    <button type="button" class="btn-eye" tabindex="-1" onclick="togglePassword(this)">
+                        <svg class="eye-on" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                        <svg class="eye-off hidden" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>
+                    </button>
+                </div>
+            </div>
+
+            <div class="form-group-large" style="margin-top: 24px;">
+                <label>Change Size (MB)</label>
+                <input id="set_new_size" class="input-large" type="number" placeholder="New size in MB" />
+                <p class="text-muted" style="font-size: 13px; margin-top: 6px;">Size can only be increased.</p>
+            </div>
+
+            <div class="modal-actions" style="margin-top: 32px;">
+                <button id="btn_settings_close" class="btn btn-secondary btn-large">Close</button>
+                <button id="btn_settings_save" class="btn btn-primary btn-large">Save</button>
+            </div>
+        </div>
+    </div>
+
+    <div id="loading-overlay" class="loading-overlay hidden">
+        <div class="spinner"></div>
+    </div>
+    <div id="toast-container" class="toast-container"></div>
+
+    <main class="app-content">
+        
+        <div id="flow-container" class="flow-container hidden">
+            
+            <section id="step-license" class="step hidden">
+                <h1 class="step-title">Panic Vault</h1>
+                <p class="step-subtitle">Unregistered Version</p>
+                
+                <div class="step-content">
+                    <p class="text-center trial-text" id="trial-status">Checking license…</p>
+                    <input type="text" id="license-key" class="input-large" placeholder="Enter License Key" />
+                    <p class="text-center text-muted" style="font-size: 12px; margin-top: 12px;">
+                        Device ID: <code id="machine-id">…</code>
+                    </p>
+                </div>
+
+                <div class="step-actions">
+                    <button id="btn-activate" class="btn btn-primary btn-large full-width">Activate</button>
+                </div>
+                <div style="margin-top: 24px; text-align: center;">
+                    <a href="#" id="btn-continue-trial" class="text-muted" style="text-decoration: none; font-size: 14px; font-weight: 500;">Continue without activation</a>
+                </div>
+            </section>
+
+            <section id="step-action-select" class="step hidden">
+                <h1 class="step-title">Welcome</h1>
+                <p class="step-subtitle">Select an action to continue.</p>
+                
+                <div class="step-content action-cards">
+                    <div class="action-card" id="card-open">
+                        <h3>Open Vault</h3>
+                        <p>Unlock an existing encrypted vault.</p>
+                    </div>
+                    <div class="action-card" id="card-create">
+                        <h3>Create Vault</h3>
+                        <p>Initialize a new encrypted vault and header.</p>
+                    </div>
+                </div>
+                
+                <div id="recent-vaults-container" class="hidden" style="margin-top: 32px; text-align: left; width: 100%;">
+                    <h4 style="margin-bottom: 12px; font-size: 13px; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.5px;">Recent Vaults</h4>
+                    <div id="recent-vaults-list" style="display: flex; flex-direction: column; gap: 8px;">
+                    </div>
+                </div>
+            </section>
+
+            <section id="step-open-vault" class="step hidden">
+                <h1 class="step-title">Open Vault</h1>
+                <p class="step-subtitle">Step 1: Select the vault container file (.bin).</p>
+                <div class="step-content">
+                    <div class="file-picker-group">
+                        <input id="o_vault" class="input-large" readonly placeholder="No file selected" />
+                        <button class="btn btn-secondary btn-large" data-pick="o_vault_open">Browse</button>
+                    </div>
+                </div>
+                <div class="step-actions">
+                    <button class="btn btn-secondary btn-large btn-back" data-back="step-action-select">Back</button>
+                    <button class="btn btn-primary btn-large" id="btn-next-o-header">Next</button>
+                </div>
+            </section>
+
+            <section id="step-open-header" class="step hidden">
+                <h1 class="step-title">Open Header</h1>
+                <p class="step-subtitle">Step 2: Select the disconnected header file (.hdr).</p>
+                <div class="step-content">
+                    <div class="file-picker-group">
+                        <input id="o_header" class="input-large" readonly placeholder="No file selected" />
+                        <button class="btn btn-secondary btn-large" data-pick="o_header_open">Browse</button>
+                    </div>
+                </div>
+                <div class="step-actions">
+                    <button class="btn btn-secondary btn-large btn-back" data-back="step-open-vault">Back</button>
+                    <button class="btn btn-primary btn-large" id="btn-next-o-pw">Next</button>
+                </div>
+            </section>
+
+            <section id="step-open-pw" class="step hidden">
+                <h1 class="step-title">Unlock Vault</h1>
+                <p class="step-subtitle">Step 3: Enter your decryption password.</p>
+                <div class="step-content">
+                    <div class="form-group-large">
+                        <div class="password-wrapper">
+                            <input id="o_pw" class="input-large" type="password" placeholder="Password" />
+                            <button type="button" class="btn-eye" tabindex="-1" onclick="togglePassword(this)">
+                                <svg class="eye-on" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                                <svg class="eye-off hidden" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+                <div class="step-actions">
+                    <button class="btn btn-secondary btn-large btn-back" data-back="step-open-header">Back</button>
+                    <button id="btn_open" class="btn btn-primary btn-large">Unlock in App</button>
+                </div>
+            </section>
+
+            <section id="step-create-vault" class="step hidden">
+                <h1 class="step-title">Create Vault</h1>
+                <p class="step-subtitle">Step 1: Choose where to save the vault container (.bin).</p>
+                <div class="step-content">
+                    <div class="file-picker-group">
+                        <input id="c_vault" class="input-large" readonly placeholder="Destination path..." />
+                        <button class="btn btn-secondary btn-large" data-pick="c_vault_save">Browse</button>
+                    </div>
+                </div>
+                <div class="step-actions">
+                    <button class="btn btn-secondary btn-large btn-back" data-back="step-action-select">Back</button>
+                    <button class="btn btn-primary btn-large" id="btn-next-c-header">Next</button>
+                </div>
+            </section>
+
+            <section id="step-create-header" class="step hidden">
+                <h1 class="step-title">Create Header</h1>
+                <p class="step-subtitle">Step 2: Choose where to save the header (.hdr). Must be on a separate drive.</p>
+                <div class="step-content">
+                    <div class="file-picker-group">
+                        <input id="c_header" class="input-large" readonly placeholder="Destination path..." />
+                        <button class="btn btn-secondary btn-large" data-pick="c_header_save">Browse</button>
+                    </div>
+                    <div id="c_warn" class="warn hidden">Warning: Vault and Header are on the same drive. Anti-forensic security is compromised.</div>
+                </div>
+                <div class="step-actions">
+                    <button class="btn btn-secondary btn-large btn-back" data-back="step-create-vault">Back</button>
+                    <button class="btn btn-primary btn-large" id="btn-next-c-pw">Next</button>
+                </div>
+            </section>
+
+            <section id="step-create-pw" class="step hidden">
+                <h1 class="step-title">Configure Vault</h1>
+                <p class="step-subtitle">Step 3: Set password and capacity.</p>
+                <div class="step-content">
+                    <div class="form-group-large">
+                        <label>Password</label>
+                        <div class="password-wrapper">
+                            <input id="c_pw" class="input-large" type="password" placeholder="Strong password" />
+                            <button type="button" class="btn-eye" tabindex="-1" onclick="togglePassword(this)">
+                                <svg class="eye-on" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
+                                <svg class="eye-off hidden" viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"></path><line x1="1" y1="1" x2="23" y2="23"></line></svg>
+                            </button>
+                        </div>
+                        <div class="password-strength-container">
+                            <div id="password-strength-bar" class="password-strength-bar"></div>
+                        </div>
+                    </div>
+                    <div class="form-group-large">
+                        <label>Size (MB)</label>
+                        <input id="c_size" class="input-large" type="number" min="1" value="64" />
+                    </div>
+                </div>
+                <div class="step-actions">
+                    <button class="btn btn-secondary btn-large btn-back" data-back="step-create-header">Back</button>
+                    <button id="btn_create" class="btn btn-primary btn-large">Create Vault</button>
+                </div>
+            </section>
+
         </div>
 
-        <!-- Открыть -->
-        <div id="tab-open" class="tabpane">
-          <label>Файл контейнера (vault.bin)</label>
-          <div class="row">
-            <input id="o_vault" placeholder="…\vault.bin" />
-            <button class="ghost" data-pick="o_vault_open">Обзор…</button>
-          </div>
+        <section id="view-unlocked" class="view hidden">
+            
+            <header class="vault-header">
+                <div class="vault-info">
+                    <div class="info-item">
+                        <span class="info-label">Vault</span>
+                        <code id="u_vault" class="info-value"></code>
+                    </div>
+                    <div class="info-item">
+                        <span class="info-label">Header</span>
+                        <code id="u_header" class="info-value"></code>
+                    </div>
+                </div>
+                <div class="vault-header-actions">
+                    <button id="btn_settings" class="btn btn-secondary btn-large">Settings</button>
+                    <button id="btn_lock" class="btn btn-secondary btn-large">Lock</button>
+                    <button id="btn_panic" class="btn btn-danger btn-large">PANIC</button>
+                </div>
+            </header>
 
-          <label>Заголовок</label>
-          <div class="row">
-            <input id="o_header" placeholder="…\vault.hdr" />
-            <button class="ghost" data-pick="o_header_open">Обзор…</button>
-          </div>
+            <div class="vault-workspace" id="ws_files">
+                <div class="vault-toolbar">
+                    <h2 class="section-title">Files</h2>
+                    <div class="toolbar-right">
+                        <span id="u_count" class="file-count">0 items</span>
+                        <button id="btn_add" class="btn btn-primary btn-large">Add Files</button>
+                        <div style="width: 1px; height: 32px; background: var(--border-color); margin: 0 16px;"></div>
+                        <select id="ws_drive" class="input-large" style="width: 80px; padding: 12px; cursor: pointer;">
+                            <option value="Z:">Z:</option>
+                            <option value="Y:">Y:</option>
+                            <option value="X:">X:</option>
+                            <option value="M:">M:</option>
+                        </select>
+                        <button id="btn_mount_ws" class="btn btn-secondary btn-large">Mount Drive</button>
+                    </div>
+                </div>
 
-          <label>Пароль</label>
-          <input id="o_pw" type="password" placeholder="пароль" />
+                <div class="file-list-container">
+                    <table class="file-table" id="file-table-elem">
+                        <thead>
+                            <tr>
+                                <th>Name</th>
+                                <th class="text-right">Size</th>
+                                <th class="text-right">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="filelist">
+                        </tbody>
+                    </table>
+                    <div id="empty-state" class="empty-state hidden">
+                        <p>No files in the vault.</p>
+                        <p class="text-muted" style="margin-top: 8px;">Click "Add Files" to begin.</p>
+                    </div>
+                </div>
+            </div>
 
-          <button id="btn_open" class="primary">Открыть хранилище</button>
-        </div>
-      </section>
+            <div class="vault-workspace hidden" id="ws_mounted" style="align-items: center; justify-content: center;">
+                <div class="step-content text-center" style="padding: 40px; background: var(--bg-surface); border-radius: var(--radius); border: 1px solid var(--border-color); max-width: 500px; width: 100%;">
+                    <h1 class="step-title" style="color: var(--success-color)">Vault Mounted</h1>
+                    <p class="step-subtitle">Your vault is currently accessible via Windows Explorer.</p>
+                    <h2 id="ws_mounted_drive" style="font-size: 64px; color: var(--primary-color); margin: 24px 0;">Z:</h2>
+                    <button id="btn_open_explorer_ws" class="btn btn-primary btn-large">Open in Explorer</button>
+                    <p class="text-muted" style="margin-top: 16px;">App access is suspended. Return to app by unmounting.</p>
+                    <button id="btn_unmount_ws" class="btn btn-secondary btn-large" style="margin-top: 24px;">Unmount & Return</button>
+                </div>
+            </div>
 
-      <!-- ОТКРЫТО -->
-      <section id="unlocked" class="card hidden">
-        <div class="vaultinfo">
-          <div><span class="muted">vault.bin:</span> <code id="u_vault"></code></div>
-          <div><span class="muted">заголовок:</span> <code id="u_header"></code></div>
-        </div>
-
-        <div class="filesbar">
-          <button id="btn_add" class="primary">Добавить файлы…</button>
-          <span id="u_count" class="muted"></span>
-        </div>
-
-        <div class="tablewrap">
-          <table>
-            <thead>
-              <tr><th>Имя</th><th class="right">Размер</th><th></th></tr>
-            </thead>
-            <tbody id="filelist"></tbody>
-          </table>
-          <div id="empty" class="empty hidden">Хранилище пусто</div>
-        </div>
-
-        <div class="bottombar">
-          <button id="btn_lock" class="ghost">Закрыть (замок)</button>
-          <button id="btn_panic" class="danger">ПАНИКА · сжечь заголовок</button>
-        </div>
-      </section>
+        </section>
     </main>
 
-    <div id="toast" class="toast hidden"></div>
     <script src="app.js"></script>
-  </body>
+</body>
 </html>
