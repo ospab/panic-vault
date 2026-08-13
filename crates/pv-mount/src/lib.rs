@@ -584,7 +584,36 @@ impl FileSystemContext for VaultFs {
     }
 }
 
+/// Найти RAW-флешку с этим томом среди всех физических дисков — по содержимому, а не по
+/// номеру устройства (устойчиво к смене `\\.\PhysicalDriveX`).
+///
+/// Мастер-ключ выводится из заголовка+пароля **один раз**, затем на каждом диске читается
+/// только сектор 0 (read-only, безопасно для чужих дисков) и проверяется, расшифровывается ли
+/// он в валидный каталог тома. Никаких меток на устройстве не нужно — отрицаемость сохраняется.
+#[cfg(windows)]
+pub fn find_raw_vault(header_bytes: &[u8], password: &[u8]) -> Option<String> {
+    let header = Header::decode(header_bytes).ok()?;
+    let sector_size = header.sector_size as usize;
+    let master_key = header.open(password, None).ok()?; // Argon2id один раз
+    for idx in 0..=31u32 {
+        let path = format!("\\\\.\\PhysicalDrive{idx}");
+        let Ok(backend) = RawBackend::open_readonly(&path, sector_size) else {
+            continue; // нет такого диска / нет прав — пропускаем
+        };
+        let Ok(vol) = EncryptedVolume::new(backend, &master_key) else {
+            continue;
+        };
+        if VaultStore::load(&vol).is_ok() {
+            return Some(path); // сектор 0 расшифровался в валидный store → это наш том
+        }
+    }
+    None
+}
+
 /// Открыть том и смонтировать его в `mount_point` (например, `"Z:"`).
+///
+/// `vault_path` может быть файлом, `\\.\PhysicalDriveX`, либо `"auto"` — тогда нужная RAW-флешка
+/// ищется по содержимому среди всех дисков (см. [`find_raw_vault`]).
 ///
 /// Возвращает живой `FileSystemHost`; пока он не сброшен (drop) или не вызван `unmount`,
 /// диск примонтирован. Ключи держатся внутри `VaultFs`.
@@ -600,6 +629,24 @@ pub fn mount_vault(
     let header_bytes = std::fs::read(header_path).map_err(|e| format!("read header: {e}"))?;
     let header = Header::decode(&header_bytes).map_err(|e| format!("decode header: {e}"))?;
     let sector_size = header.sector_size as usize;
+
+    // "auto" → найти нужную RAW-флешку по содержимому (устойчиво к смене номера PhysicalDriveX).
+    let resolved;
+    let vault_path: &str = if vault_path == "auto" {
+        #[cfg(windows)]
+        {
+            resolved = find_raw_vault(&header_bytes, password.as_bytes())
+                .ok_or_else(|| "no matching Panic Vault device found on any drive".to_string())?;
+            resolved.as_str()
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("auto device is Windows-only".into());
+        }
+    } else {
+        vault_path
+    };
+
     let is_raw = vault_path.starts_with("\\\\.\\PhysicalDrive");
     let backend = if is_raw {
         #[cfg(windows)]

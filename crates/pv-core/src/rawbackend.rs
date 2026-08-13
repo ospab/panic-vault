@@ -48,6 +48,18 @@ impl RawBackend {
         Ok(Self { file, sector_size, sector_count })
     }
 
+    /// Открыть устройство **только для чтения** — для безопасного сканирования (поиск нужной
+    /// флешки по содержимому не должен иметь возможности что-то испортить на чужих дисках).
+    pub fn open_readonly(device_path: &str, sector_size: usize) -> Result<Self> {
+        check_sector_size(sector_size)?;
+        let file = open_raw_device(device_path, false)?;
+        let device_bytes = query_device_size(&file)?;
+        if device_bytes < sector_size as u64 {
+            return Err(Error::Invalid("device too small"));
+        }
+        Ok(Self { file, sector_size, sector_count: device_bytes / sector_size as u64 })
+    }
+
     /// Инициализировать устройство под хранилище: dismount ФС (если была), вернуть backend.
     ///
     /// **Данные на устройстве будут уничтожены** — ФС перезаписывается шифртекстом.

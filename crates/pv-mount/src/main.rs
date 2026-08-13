@@ -102,17 +102,36 @@ fn create(
     size_mb: &str,
     fast: bool,
 ) -> Result<(), String> {
+    let creds = [Credential::password_only(password.as_bytes().to_vec())];
+    // `fast` — слабый KDF ТОЛЬКО для тестов/отладки (быстрое открытие в debug-сборке).
+    let kdf = if fast { KdfParams::fast_for_tests() } else { KdfParams::strong() };
+
+    // RAW-устройство: инициализируем флешку (Clear-Disk + dismount) и пишем на неё. size_mb
+    // игнорируется — ёмкость задаёт само устройство. Требует прав администратора.
+    if vault_path.starts_with("\\\\.\\PhysicalDrive") {
+        #[cfg(windows)]
+        {
+            let backend = pv_core::RawBackend::init_device(vault_path, SECTOR_SIZE)
+                .map_err(|e| format!("init device: {e}"))?;
+            let (header_bytes, mut volume) =
+                create_volume(&creds, kdf, backend).map_err(|e| e.to_string())?;
+            VaultStore::empty().save(&mut volume).map_err(|e| e.to_string())?;
+            std::fs::write(header_path, &header_bytes).map_err(|e| e.to_string())?;
+            println!("CREATED raw vault on {vault_path} (+ header {header_path})");
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        return Err("raw device access is only supported on Windows".into());
+    }
+
+    // Файл-контейнер.
     let size_mb: u64 = size_mb.parse().map_err(|_| "bad size_mb".to_string())?;
     if size_mb == 0 {
         return Err("size must be > 0".into());
     }
     let sector_count = size_mb * 1024 * 1024 / SECTOR_SIZE as u64;
-
     let backend =
         FileBackend::create(vault_path, SECTOR_SIZE, sector_count).map_err(|e| e.to_string())?;
-    let creds = [Credential::password_only(password.as_bytes().to_vec())];
-    // `fast` — слабый KDF ТОЛЬКО для тестов/отладки (быстрое открытие в debug-сборке).
-    let kdf = if fast { KdfParams::fast_for_tests() } else { KdfParams::strong() };
     let (header_bytes, mut volume) =
         create_volume(&creds, kdf, backend).map_err(|e| e.to_string())?;
     VaultStore::empty().save(&mut volume).map_err(|e| e.to_string())?;
