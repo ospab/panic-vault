@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::process::{Child, Command, Stdio};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use pv_core::{
@@ -74,6 +74,9 @@ struct VaultSession {
 struct AppState {
     session: Mutex<Option<VaultSession>>,
     mount: Mutex<Option<Child>>,
+    /// Буква диска активного RAW-монтирования (живёт в elevated-хелпере, не как дочерний
+    /// процесс) — чтобы `unmount_drive` знал, что размонтировать надо через задачу.
+    raw_mount: Mutex<Option<String>>,
 }
 
 #[derive(Serialize)]
@@ -370,6 +373,24 @@ fn mount_drive(
     require_paid("Mounting the drive")?;
     *state.session.lock().unwrap() = None;
 
+    // RAW-устройство (или "auto") требует админа → монтируем в elevated-хелпере через задачу.
+    #[cfg(windows)]
+    {
+        let is_raw = vault_path.starts_with("\\\\.\\PhysicalDrive") || vault_path == "auto";
+        if is_raw && raw_helper_installed() {
+            helper_call(
+                serde_json::json!({
+                    "op": "mount", "device": vault_path, "header": header_path,
+                    "drive": drive, "password": password,
+                }),
+                40,
+            )?;
+            *state.raw_mount.lock().unwrap() = Some(drive);
+            return Ok(());
+        }
+    }
+
+    // Файл-контейнер → обычный дочерний pv-mount (без админа).
     let exe = std::env::current_exe().map_err(|e| e.to_string())?
         .with_file_name("pv-mount.exe");
 
@@ -401,6 +422,15 @@ fn mount_drive(
 
 #[tauri::command]
 fn unmount_drive(state: State<'_, AppState>) -> Result<(), String> {
+    // RAW-маунт живёт в elevated-хелпере — размонтируем через задачу, а не kill дочернего.
+    #[cfg(windows)]
+    {
+        let raw = state.raw_mount.lock().unwrap().take();
+        if let Some(drive) = raw {
+            let _ = helper_call(serde_json::json!({ "op": "unmount", "drive": drive }), 15);
+            return Ok(());
+        }
+    }
     if let Some(mut c) = state.mount.lock().unwrap().take() {
         let _ = c.kill();
         let _ = c.wait();
@@ -494,7 +524,7 @@ fn settings_change(
 
 // --- USB drive enumeration (Windows only) ---
 
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 struct DriveInfo {
     /// Путь к физическому устройству: `\\\\.\\PhysicalDrive1`
     path: String,
@@ -510,6 +540,24 @@ struct DriveInfo {
 
 #[tauri::command]
 fn list_usb_drives() -> Result<Vec<DriveInfo>, String> {
+    // Перечисление физдисков требует админа. Если установлена elevated-задача — делаем это в
+    // ней (без запроса прав). Иначе (dev / нет установки) — пробуем в процессе.
+    #[cfg(windows)]
+    {
+        if raw_helper_installed() {
+            let v = helper_call(serde_json::json!({ "op": "list" }), 20)?;
+            let drives = v
+                .get("drives")
+                .and_then(|d| d.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| serde_json::from_value::<DriveInfo>(x.clone()).ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            return Ok(drives);
+        }
+    }
     enumerate_drives()
 }
 
@@ -737,9 +785,24 @@ fn create_raw_vault(
             return Err("Device path and header path must be provided".into());
         }
 
+        // Создание на сыром устройстве требует админа → делаем в elevated-хелпере (без UAC).
+        // Сессию в приложении при этом НЕ открываем: RAW-том используется через монтирование
+        // (диск Z:), а не через встроенный файловый менеджер.
+        if raw_helper_installed() {
+            helper_call(
+                serde_json::json!({
+                    "op": "create", "device": device_path,
+                    "header": header_path, "password": password,
+                }),
+                120,
+            )?;
+            return Ok(());
+        }
+
         let header_path_pb = PathBuf::from(&header_path);
 
-        // Инициализируем RAW-backend: снимаем ФС, получаем доступ к блочному устройству
+        // Fallback (без установленной задачи, напр. dev): инициализируем backend в процессе —
+        // требует запуска приложения с правами администратора.
         let backend = RawBackend::init_device(&device_path, SECTOR_SIZE)
             .map_err(|e| format!("Failed to access device: {e}"))?;
 
@@ -787,6 +850,56 @@ const HELPER_TASK: &str = "Panic Vault Elevated Helper";
 fn op_json_path() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     base.join("PanicVault").join("op.json")
+}
+
+/// Выполнить операцию в elevated-хелпере через Scheduled Task и дождаться результата.
+///
+/// Пишет запрос в op.json (хелпер его затирает), запускает задачу (`schtasks /run` — без UAC,
+/// т.к. права на запуск выданы установщиком), затем опрашивает result.json, куда хелпер кладёт
+/// `{ok, error, drives?}`. Возвращает разобранный результат или ошибку хелпера.
+#[cfg(windows)]
+fn helper_call(req: serde_json::Value, timeout_secs: u64) -> Result<serde_json::Value, String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let op_path = op_json_path();
+    let dir = op_path.parent().ok_or("no state dir")?.to_path_buf();
+    let _ = fs::create_dir_all(&dir);
+    let result_path = dir.join("result.json");
+    let _ = fs::remove_file(&result_path);
+    fs::write(&op_path, serde_json::to_vec(&req).map_err(err)?).map_err(err)?;
+
+    let started = Command::new("schtasks")
+        .args(["/run", "/tn", HELPER_TASK])
+        .creation_flags(CREATE_NO_WINDOW)
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !started {
+        let _ = fs::remove_file(&op_path); // не оставляем пароль на диске
+        return Err(
+            "Elevated helper task not found. Reinstall Panic Vault to enable raw-flash support."
+                .into(),
+        );
+    }
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        if let Ok(bytes) = fs::read(&result_path) {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                let _ = fs::remove_file(&result_path);
+                if v.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+                    return Ok(v);
+                }
+                let e = v.get("error").and_then(|e| e.as_str()).unwrap_or("helper operation failed");
+                return Err(e.to_string());
+            }
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("Elevated helper did not respond in time".into());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
 }
 
 /// Установлена ли задача elevated-хелпера (т.е. поддержка сырых флешек без UAC).

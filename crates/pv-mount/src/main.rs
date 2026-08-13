@@ -34,8 +34,6 @@ struct ElevatedOp {
     drive: String,
     #[serde(default)]
     password: String,
-    #[serde(default)]
-    size_mb: u64,
 }
 
 fn main() {
@@ -155,40 +153,183 @@ fn run_elevated(args_path: &str) -> Result<(), String> {
     let op: ElevatedOp = serde_json::from_slice(&raw).map_err(|e| format!("bad op json: {e}"))?;
 
     match op.op.as_str() {
+        // Перечислить физические диски (нужен админ) и вернуть их в result.json.
+        "list" => {
+            let drives = enumerate_drives();
+            write_result(true, "", Some(&drives));
+            Ok(())
+        }
         "create" => {
-            let backend = pv_core::RawBackend::init_device(&op.device, SECTOR_SIZE)
-                .map_err(|e| format!("init device: {e}"))?;
-            let creds = [Credential::password_only(op.password.into_bytes())];
-            let (header_bytes, mut volume) =
-                create_volume(&creds, KdfParams::strong(), backend).map_err(|e| e.to_string())?;
-            VaultStore::empty().save(&mut volume).map_err(|e| e.to_string())?;
-            std::fs::write(&op.header, &header_bytes).map_err(|e| e.to_string())?;
-            let _ = op.size_mb; // у RAW размер задаётся устройством, не параметром
-            println!("CREATED raw vault on {}", op.device);
-            Ok(())
+            let r = (|| -> Result<(), String> {
+                let backend = pv_core::RawBackend::init_device(&op.device, SECTOR_SIZE)
+                    .map_err(|e| format!("init device: {e}"))?;
+                let creds = [Credential::password_only(op.password.clone().into_bytes())];
+                let (header_bytes, mut volume) =
+                    create_volume(&creds, KdfParams::strong(), backend).map_err(|e| e.to_string())?;
+                VaultStore::empty().save(&mut volume).map_err(|e| e.to_string())?;
+                std::fs::write(&op.header, &header_bytes).map_err(|e| e.to_string())?;
+                Ok(())
+            })();
+            write_result(r.is_ok(), r.as_ref().err().map_or("", String::as_str), None);
+            r
         }
-        "mount" => {
-            let _host = pv_mount::mount_vault(&op.device, &op.header, &op.password, &op.drive)?;
-            write_pidfile(&op.drive)?;
-            println!("MOUNTED {} at {}", op.device, op.drive);
-            // Держим том смонтированным, пока процесс не убьёт операция unmount.
-            loop {
-                std::thread::park();
+        "mount" => match pv_mount::mount_vault(&op.device, &op.header, &op.password, &op.drive) {
+            Ok(_host) => {
+                let _ = write_pidfile(&op.drive);
+                write_result(true, "", None); // сообщаем GUI об успехе ДО блокировки
+                println!("MOUNTED at {}", op.drive);
+                // Держим том смонтированным, пока процесс не убьёт операция unmount.
+                loop {
+                    std::thread::park();
+                }
             }
-        }
+            Err(e) => {
+                write_result(false, &e, None);
+                Err(e)
+            }
+        },
         "unmount" => {
-            let pid = read_pidfile(&op.drive)?;
-            // Оба процесса elevated (один пользователь, RunLevel Highest) → можем завершить.
-            // Смерть mount-процесса заставляет WinFsp размонтировать диск.
-            let _ = std::process::Command::new("taskkill")
-                .args(["/PID", &pid.to_string(), "/F"])
-                .status();
-            let _ = std::fs::remove_file(pidfile_path(&op.drive));
-            println!("UNMOUNTED {}", op.drive);
-            Ok(())
+            let r = (|| -> Result<(), String> {
+                let pid = read_pidfile(&op.drive)?;
+                // Оба процесса elevated → можем завершить mount-процесс; WinFsp размонтирует.
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/PID", &pid.to_string(), "/F"])
+                    .status();
+                let _ = std::fs::remove_file(pidfile_path(&op.drive));
+                Ok(())
+            })();
+            write_result(r.is_ok(), r.as_ref().err().map_or("", String::as_str), None);
+            r
         }
-        other => Err(format!("unknown op: {other}")),
+        other => {
+            write_result(false, &format!("unknown op: {other}"), None);
+            Err(format!("unknown op: {other}"))
+        }
     }
+}
+
+/// Записать результат операции в result.json (GUI его читает после запуска задачи).
+fn write_result(ok: bool, error: &str, drives: Option<&[DriveInfo]>) {
+    let v = serde_json::json!({ "ok": ok, "error": error, "drives": drives });
+    let _ = std::fs::write(state_dir().join("result.json"), serde_json::to_vec(&v).unwrap_or_default());
+}
+
+// --- Перечисление физических дисков (нужен админ; выполняется в elevated-хелпере) ---
+
+#[derive(serde::Serialize)]
+struct DriveInfo {
+    path: String,
+    label: String,
+    size_bytes: u64,
+    fs_type: String,
+    is_removable: bool,
+}
+
+#[cfg(windows)]
+fn enumerate_drives() -> Vec<DriveInfo> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+
+    let mut out = Vec::new();
+    for idx in 0..=31u32 {
+        let path = format!("\\\\.\\PhysicalDrive{idx}");
+        // read-only, БЕЗ NO_BUFFERING (иначе Vec-буферы не выровнены → ошибки чтения).
+        let file = match OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(_) => continue,
+        };
+        let Some((size_bytes, is_removable)) = query_drive_info(&file) else { continue };
+        let fs_type = detect_fs_type(&file);
+        out.push(DriveInfo {
+            path,
+            label: format!("Drive {idx} ({:.1} GB)", size_bytes as f64 / 1_073_741_824.0),
+            size_bytes,
+            fs_type,
+            is_removable,
+        });
+    }
+    out
+}
+
+#[cfg(windows)]
+fn query_drive_info(file: &std::fs::File) -> Option<(u64, bool)> {
+    use std::os::windows::io::AsRawHandle;
+
+    let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    let mut returned: u32 = 0;
+    const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x0007_00A0;
+    #[repr(C)]
+    struct DiskGeometry {
+        cylinders: i64,
+        media_type: u32,
+        tracks_per_cylinder: u32,
+        sectors_per_track: u32,
+        bytes_per_sector: u32,
+    }
+    #[repr(C)]
+    struct DiskGeometryEx {
+        geometry: DiskGeometry,
+        disk_size: i64,
+        data: [u8; 1],
+    }
+    let mut geom: DiskGeometryEx = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        windows_sys::Win32::System::IO::DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+            std::ptr::null(),
+            0,
+            (&mut geom as *mut DiskGeometryEx).cast(),
+            std::mem::size_of::<DiskGeometryEx>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let is_removable = geom.geometry.media_type != 12; // 12 = FixedMedia
+    Some((geom.disk_size as u64, is_removable))
+}
+
+#[cfg(windows)]
+fn detect_fs_type(file: &std::fs::File) -> String {
+    use std::os::windows::fs::FileExt;
+    let mut s0 = vec![0u8; 512];
+    if file.seek_read(&mut s0, 0).unwrap_or(0) < 512 {
+        return "unknown".into();
+    }
+    let oem = &s0[3..11];
+    if oem == b"FAT32   " {
+        return "FAT32".into();
+    }
+    if oem == b"EXFAT   " {
+        return "exFAT".into();
+    }
+    if oem == b"NTFS    " {
+        return "NTFS".into();
+    }
+    if oem == b"FAT     " || oem == b"MSDOS5.0" {
+        return "FAT".into();
+    }
+    if s0[510] == 0x55 && s0[511] == 0xAA {
+        let part_type = s0[446 + 4];
+        return match part_type {
+            0x0B | 0x0C => "FAT32".into(),
+            0x06 | 0x0E => "FAT16".into(),
+            0x07 => "NTFS/exFAT".into(),
+            0x00 => "RAW".into(),
+            0xEE => "GPT".into(),
+            _ => format!("part 0x{part_type:02X}"),
+        };
+    }
+    "RAW".into() // ни VBR, ни MBR — сырое устройство (в т.ч. под PanicVault)
 }
 
 /// Перезаписать файл случайными байтами и удалить (best-effort; на флеше FTL не гарантирует).
