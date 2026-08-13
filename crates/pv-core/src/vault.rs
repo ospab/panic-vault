@@ -44,6 +44,23 @@ pub fn open_volume<B: BlockBackend>(
     EncryptedVolume::new(backend, &master_key)
 }
 
+/// Сменить учётные данные заголовка, не трогая payload.
+///
+/// Открывает заголовок старыми факторами (это же и авторизация), затем перезапечатывает тот
+/// же мастер-ключ под `new_credentials`. Возвращает новые байты заголовка для записи на диск.
+pub fn rekey_header(
+    header_bytes: &[u8],
+    old_password: &[u8],
+    old_keyfile: Option<&[u8]>,
+    new_credentials: &[Credential],
+    kdf: KdfParams,
+) -> Result<Vec<u8>> {
+    let header = Header::decode(header_bytes)?;
+    let master_key = header.open(old_password, old_keyfile)?;
+    let new_header = Header::reseal(&master_key, new_credentials, kdf, header.sector_size)?;
+    Ok(new_header.encode())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

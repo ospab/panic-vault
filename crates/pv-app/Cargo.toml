@@ -16,3 +16,10 @@ rfd = "0.14"
 getrandom = "0.2"
 pv-core = { path = "../pv-core" }
 pv-license = { path = "../pv-license" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+] }

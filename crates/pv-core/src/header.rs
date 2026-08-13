@@ -88,6 +88,36 @@ impl Header {
         Ok((Header { sector_size, slots }, master_key))
     }
 
+    /// Запечатать **существующий** мастер-ключ под новый набор факторов.
+    ///
+    /// Используется при смене пароля: мастер-ключ тома не меняется (payload не нужно
+    /// перешифровывать), меняется только его обёртка в keyslot'ах.
+    pub fn reseal(
+        master_key: &[u8],
+        credentials: &[Credential],
+        kdf: KdfParams,
+        sector_size: u32,
+    ) -> Result<Header> {
+        if credentials.is_empty() {
+            return Err(Error::Invalid("need at least one credential"));
+        }
+        if credentials.len() > MAX_SLOTS as usize {
+            return Err(Error::Invalid("too many credentials"));
+        }
+        if master_key.len() != MASTER_KEY_LEN {
+            return Err(Error::Invalid("master key must be 64 bytes"));
+        }
+        if sector_size < 16 || sector_size % 16 != 0 {
+            return Err(Error::Invalid("sector size must be a multiple of 16"));
+        }
+        let ctx = Self::ctx();
+        let mut slots = Vec::with_capacity(credentials.len());
+        for c in credentials {
+            slots.push(KeySlot::seal(master_key, &c.password, c.keyfile.as_deref(), kdf, &ctx)?);
+        }
+        Ok(Header { sector_size, slots })
+    }
+
     /// Попытаться открыть том: перебрать слоты, вернуть мастер-ключ по первому успеху.
     pub fn open(&self, password: &[u8], keyfile: Option<&[u8]>) -> Result<Zeroizing<Vec<u8>>> {
         let ctx = Self::ctx();
@@ -98,6 +128,39 @@ impl Header {
         }
         Err(Error::InvalidCredentialsOrCorrupt)
     }
+
+    /// Создать новый header с теми же данными тома (сектор, мастер-ключ), но новыми учётными
+    /// данными. Используется для смены пароля без перешифровки всего payload.
+    ///
+    /// `master_key` — результат `Header::open()` на старом пароле.
+    /// Возвращает байты нового header — их нужно сохранить поверх старого файла.
+    pub fn rekey(
+        &self,
+        master_key: &Zeroizing<Vec<u8>>,
+        new_credentials: &[Credential],
+        new_kdf: KdfParams,
+    ) -> Result<Vec<u8>> {
+        if new_credentials.is_empty() {
+            return Err(Error::Invalid("need at least one credential"));
+        }
+        if new_credentials.len() > 64 {
+            return Err(Error::Invalid("too many credentials"));
+        }
+        let ctx = Self::ctx();
+        let mut slots = Vec::with_capacity(new_credentials.len());
+        for c in new_credentials {
+            slots.push(KeySlot::seal(
+                master_key,
+                &c.password,
+                c.keyfile.as_deref(),
+                new_kdf,
+                &ctx,
+            )?);
+        }
+        let new_header = Header { sector_size: self.sector_size, slots };
+        Ok(new_header.encode())
+    }
+
 
     /// Сериализовать заголовок в байты (см. формат в DESIGN.md §5).
     pub fn encode(&self) -> Vec<u8> {

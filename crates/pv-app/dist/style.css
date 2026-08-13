@@ -188,6 +188,12 @@ a.text-muted:hover { color: var(--text-primary); }
   background-color: var(--bg-surface);
 }
 
+/* Hide default browser password reveal eye (fixes double eye issue in Edge/Chrome) */
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+    display: none;
+}
+
 .file-picker-group {
   display: flex;
   gap: 12px;
@@ -395,11 +401,13 @@ a.text-muted:hover { color: var(--text-primary); }
 /* Password eye button */
 .password-wrapper {
   position: relative;
-  display: block;
+  display: flex;
+  align-items: center;
   width: 100%;
 }
-.password-wrapper input {
-  padding-right: 40px !important;
+.password-wrapper .input-large {
+  flex: 1;
+  padding-right: 48px !important;
 }
 .btn-eye {
   position: absolute;
@@ -415,7 +423,13 @@ a.text-muted:hover { color: var(--text-primary); }
   align-items: center;
   justify-content: center;
   transition: color 0.2s;
+  line-height: 0;
+  z-index: 1;
 }
 .btn-eye:hover {
   color: var(--text-primary);
+}
+.btn-eye svg {
+  display: block;
+  pointer-events: none;
 }

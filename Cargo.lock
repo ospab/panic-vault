@@ -3098,6 +3098,7 @@ dependencies = [
  "serde_json",
  "tauri",
  "tauri-build",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3111,6 +3112,7 @@ dependencies = [
  "hex",
  "hkdf",
  "sha2",
+ "windows-sys 0.52.0",
  "xts-mode",
  "zeroize",
 ]

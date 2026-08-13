@@ -11,7 +11,9 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pv_core::{normalize_path, open_volume, EncryptedVolume, FileBackend, Header, VaultStore};
+use pv_core::{normalize_path, open_volume, EncryptedVolume, FileBackend, Header, VaultStore, BlockBackend};
+#[cfg(windows)]
+use pv_core::RawBackend;
 use winfsp::filesystem::{
     DirBuffer, DirInfo, DirMarker, FileInfo, FileSecurity, FileSystemContext, OpenFileInfo,
     VolumeInfo, WideNameInfo,
@@ -157,8 +159,45 @@ pub enum Handle {
     File(String),
 }
 
+pub enum AppBackend {
+    File(FileBackend),
+    #[cfg(windows)]
+    Raw(RawBackend),
+}
+
+impl BlockBackend for AppBackend {
+    fn sector_size(&self) -> usize {
+        match self {
+            AppBackend::File(b) => b.sector_size(),
+            #[cfg(windows)]
+            AppBackend::Raw(b) => b.sector_size(),
+        }
+    }
+    fn sector_count(&self) -> u64 {
+        match self {
+            AppBackend::File(b) => b.sector_count(),
+            #[cfg(windows)]
+            AppBackend::Raw(b) => b.sector_count(),
+        }
+    }
+    fn read_sector(&self, index: u64, buf: &mut [u8]) -> Result<(), pv_core::Error> {
+        match self {
+            AppBackend::File(b) => b.read_sector(index, buf),
+            #[cfg(windows)]
+            AppBackend::Raw(b) => b.read_sector(index, buf),
+        }
+    }
+    fn write_sector(&mut self, index: u64, buf: &[u8]) -> Result<(), pv_core::Error> {
+        match self {
+            AppBackend::File(b) => b.write_sector(index, buf),
+            #[cfg(windows)]
+            AppBackend::Raw(b) => b.write_sector(index, buf),
+        }
+    }
+}
+
 struct Inner {
-    volume: EncryptedVolume<FileBackend>,
+    volume: EncryptedVolume<AppBackend>,
     store: VaultStore,
     created_time: u64,
 }
@@ -561,8 +600,19 @@ pub fn mount_vault(
     let header_bytes = std::fs::read(header_path).map_err(|e| format!("read header: {e}"))?;
     let header = Header::decode(&header_bytes).map_err(|e| format!("decode header: {e}"))?;
     let sector_size = header.sector_size as usize;
-    let backend =
-        FileBackend::open(vault_path, sector_size).map_err(|e| format!("open vault: {e}"))?;
+    let is_raw = vault_path.starts_with("\\\\.\\PhysicalDrive");
+    let backend = if is_raw {
+        #[cfg(windows)]
+        {
+            AppBackend::Raw(RawBackend::open(vault_path, sector_size).map_err(|e| format!("raw open: {e}"))?)
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("Raw backend not supported".into());
+        }
+    } else {
+        AppBackend::File(FileBackend::open(vault_path, sector_size).map_err(|e| format!("open vault: {e}"))?)
+    };
     let volume = open_volume(&header_bytes, password.as_bytes(), None, backend)
         .map_err(|_| "wrong password or corrupt data".to_string())?;
     let store = VaultStore::load(&volume).map_err(|e| format!("load store: {e}"))?;

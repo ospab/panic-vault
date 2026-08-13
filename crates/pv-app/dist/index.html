@@ -168,9 +168,27 @@
                 </div>
             </section>
 
-            <section id="step-create-vault" class="step hidden">
+            <section id="step-create-mode" class="step hidden">
                 <h1 class="step-title">Create Vault</h1>
-                <p class="step-subtitle">Step 1: Choose where to save the vault container (.bin).</p>
+                <p class="step-subtitle">Step 1: Choose vault type.</p>
+                <div class="step-content action-cards">
+                    <div class="action-card" id="card-mode-file">
+                        <h3>File Container</h3>
+                        <p>Save as a .bin file anywhere on your filesystem.</p>
+                    </div>
+                    <div class="action-card" id="card-mode-raw" style="border-color: var(--danger-color);">
+                        <h3 style="color: var(--danger-color);">Raw Flash Drive</h3>
+                        <p>Write directly to a USB drive bypassing the filesystem. Maximum stealth.</p>
+                    </div>
+                </div>
+                <div class="step-actions" style="margin-top: 32px;">
+                    <button class="btn btn-secondary btn-large btn-back" data-back="step-action-select">Back</button>
+                </div>
+            </section>
+
+            <section id="step-create-vault" class="step hidden">
+                <h1 class="step-title">File Container</h1>
+                <p class="step-subtitle">Step 1a: Choose where to save the vault container (.bin).</p>
                 <div class="step-content">
                     <div class="file-picker-group">
                         <input id="c_vault" class="input-large" readonly placeholder="Destination path..." />
@@ -178,8 +196,27 @@
                     </div>
                 </div>
                 <div class="step-actions">
-                    <button class="btn btn-secondary btn-large btn-back" data-back="step-action-select">Back</button>
+                    <button class="btn btn-secondary btn-large btn-back" data-back="step-create-mode">Back</button>
                     <button class="btn btn-primary btn-large" id="btn-next-c-header">Next</button>
+                </div>
+            </section>
+
+            <section id="step-create-raw-drive" class="step hidden">
+                <h1 class="step-title">Raw Flash Drive</h1>
+                <p class="step-subtitle">Step 1a: Select a USB drive to overwrite. ALL DATA WILL BE DESTROYED.</p>
+                <div class="step-content">
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+                        <label style="margin: 0;">Available Drives</label>
+                        <button id="btn_refresh_drives" class="btn btn-secondary" style="padding: 4px 12px; font-size: 12px;">Refresh</button>
+                    </div>
+                    <select id="c_raw_drive" class="input-large" style="margin-bottom: 8px;">
+                        <option value="">Loading drives...</option>
+                    </select>
+                    <div id="c_raw_warn" class="warn hidden">Warning: This drive is formatted (<span id="c_raw_fs"></span>). Overwriting it will destroy the filesystem and all files on it.</div>
+                </div>
+                <div class="step-actions">
+                    <button class="btn btn-secondary btn-large btn-back" data-back="step-create-mode">Back</button>
+                    <button class="btn btn-danger btn-large" id="btn-next-raw-header">Select Drive</button>
                 </div>
             </section>
 

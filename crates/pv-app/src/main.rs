@@ -17,15 +17,54 @@ use tauri::State;
 
 use pv_core::{
     create_volume, open_volume, Credential, EncryptedVolume, FileBackend, Header, KdfParams,
-    VaultStore,
+    VaultStore, BlockBackend,
 };
+#[cfg(windows)]
+use pv_core::RawBackend;
 
 /// Размер XTS-сектора тома (совпадает с типичным кластером NTFS).
 const SECTOR_SIZE: usize = 4096;
 
+enum AppBackend {
+    File(FileBackend),
+    #[cfg(windows)]
+    Raw(RawBackend),
+}
+
+impl BlockBackend for AppBackend {
+    fn sector_size(&self) -> usize {
+        match self {
+            AppBackend::File(b) => b.sector_size(),
+            #[cfg(windows)]
+            AppBackend::Raw(b) => b.sector_size(),
+        }
+    }
+    fn sector_count(&self) -> u64 {
+        match self {
+            AppBackend::File(b) => b.sector_count(),
+            #[cfg(windows)]
+            AppBackend::Raw(b) => b.sector_count(),
+        }
+    }
+    fn read_sector(&self, index: u64, buf: &mut [u8]) -> Result<(), pv_core::Error> {
+        match self {
+            AppBackend::File(b) => b.read_sector(index, buf),
+            #[cfg(windows)]
+            AppBackend::Raw(b) => b.read_sector(index, buf),
+        }
+    }
+    fn write_sector(&mut self, index: u64, buf: &[u8]) -> Result<(), pv_core::Error> {
+        match self {
+            AppBackend::File(b) => b.write_sector(index, buf),
+            #[cfg(windows)]
+            AppBackend::Raw(b) => b.write_sector(index, buf),
+        }
+    }
+}
+
 /// Открытая сессия тома. Дроп зануляет ключевой материал (zeroize в pv-core).
 struct VaultSession {
-    volume: EncryptedVolume<FileBackend>,
+    volume: EncryptedVolume<AppBackend>,
     store: VaultStore,
     vault_path: PathBuf,
     header_path: PathBuf,
@@ -70,11 +109,11 @@ fn require_paid(action: &str) -> Result<(), String> {
     }
     let reason = match st {
         pv_license::Status::Expired { reason } => reason,
-        _ => "Лицензия недействительна".into(),
+        _ => "Invalid license".into(),
     };
     Err(format!(
-        "{reason}. {action} доступно по лицензии; открытие существующих хранилищ и \
-         извлечение файлов остаются бесплатными."
+        "{reason}. {action} is available with a paid license; opening existing vaults and \
+         extracting files remains free."
     ))
 }
 
@@ -105,7 +144,7 @@ fn license_deactivate() -> Result<pv_license::Status, String> {
 #[tauri::command]
 fn pick_save_vault() -> Option<String> {
     rfd::FileDialog::new()
-        .set_title("Куда сохранить vault.bin")
+        .set_title("Where to save vault.bin")
         .set_file_name("vault.bin")
         .add_filter("Vault", &["bin"])
         .save_file()
@@ -115,7 +154,7 @@ fn pick_save_vault() -> Option<String> {
 #[tauri::command]
 fn pick_save_header() -> Option<String> {
     rfd::FileDialog::new()
-        .set_title("Куда сохранить заголовок (на ДРУГОМ носителе)")
+        .set_title("Where to save header (ON A DIFFERENT DRIVE)")
         .set_file_name("vault.hdr")
         .save_file()
         .map(|p| p.to_string_lossy().into_owned())
@@ -129,7 +168,7 @@ fn pick_open_file(title: String) -> Option<String> {
 #[tauri::command]
 fn pick_files() -> Option<Vec<String>> {
     rfd::FileDialog::new()
-        .set_title("Файлы для добавления в хранилище")
+        .set_title("Files to add to the vault")
         .pick_files()
         .map(|v| v.into_iter().map(|p| p.to_string_lossy().into_owned()).collect())
 }
@@ -137,7 +176,7 @@ fn pick_files() -> Option<Vec<String>> {
 #[tauri::command]
 fn pick_dest_dir() -> Option<String> {
     rfd::FileDialog::new()
-        .set_title("Куда извлечь файл")
+        .set_title("Where to extract the file")
         .pick_folder()
         .map(|p| p.to_string_lossy().into_owned())
 }
@@ -152,30 +191,30 @@ fn create_vault(
     password: String,
     size_mb: u64,
 ) -> Result<(), String> {
-    require_paid("Создание нового хранилища")?;
+    require_paid("Creating a new vault")?;
     if password.is_empty() {
-        return Err("Пустой пароль".into());
+        return Err("Password cannot be empty".into());
     }
     if vault_path.is_empty() || header_path.is_empty() {
-        return Err("Укажите пути к vault.bin и заголовку".into());
+        return Err("Paths to vault.bin and header must be provided".into());
     }
     if vault_path == header_path {
-        return Err("Заголовок и vault.bin не могут быть одним файлом".into());
+        return Err("Header and vault.bin cannot be the same file".into());
     }
     if size_mb == 0 {
-        return Err("Размер должен быть больше 0".into());
+        return Err("Size must be greater than 0".into());
     }
     let vault_path = PathBuf::from(vault_path);
     let header_path = PathBuf::from(header_path);
     let sector_count = (size_mb * 1024 * 1024) / SECTOR_SIZE as u64;
     if sector_count == 0 {
-        return Err("Слишком маленький размер".into());
+        return Err("Size is too small".into());
     }
 
     let backend = FileBackend::create(&vault_path, SECTOR_SIZE, sector_count).map_err(err)?;
     let creds = [Credential::password_only(password.into_bytes())];
     let (header_bytes, mut volume) =
-        create_volume(&creds, KdfParams::strong(), backend).map_err(err)?;
+        create_volume(&creds, KdfParams::strong(), AppBackend::File(backend)).map_err(err)?;
 
     let store = VaultStore::empty();
     store.save(&mut volume).map_err(err)?;
@@ -194,16 +233,32 @@ fn open_vault(
     password: String,
 ) -> Result<(), String> {
     if vault_path.is_empty() || header_path.is_empty() {
-        return Err("Укажите пути к vault.bin и заголовку".into());
+        return Err("Paths to vault.bin and header must be provided".into());
     }
     let vault_path = PathBuf::from(vault_path);
     let header_path = PathBuf::from(header_path);
 
     let header_bytes = fs::read(&header_path).map_err(err)?;
     let header = Header::decode(&header_bytes).map_err(err)?;
-    let backend = FileBackend::open(&vault_path, header.sector_size as usize).map_err(err)?;
+    
+    let vault_path_str = vault_path.to_string_lossy();
+    let is_raw = vault_path_str.starts_with("\\\\.\\PhysicalDrive");
+    
+    let backend = if is_raw {
+        #[cfg(windows)]
+        {
+            AppBackend::Raw(RawBackend::open(&vault_path_str, header.sector_size as usize).map_err(err)?)
+        }
+        #[cfg(not(windows))]
+        {
+            return Err("Raw backend not supported on this platform".into());
+        }
+    } else {
+        AppBackend::File(FileBackend::open(&vault_path, header.sector_size as usize).map_err(err)?)
+    };
+
     let volume = open_volume(&header_bytes, password.as_bytes(), None, backend)
-        .map_err(|_| "Неверный пароль или повреждённые данные".to_string())?;
+        .map_err(|_| "Invalid password or corrupted data".to_string())?;
     let store = VaultStore::load(&volume).map_err(err)?;
 
     *state.session.lock().unwrap() =
@@ -239,20 +294,20 @@ fn panic_burn(state: State<'_, AppState>) -> Result<(), String> {
 #[tauri::command]
 fn list_files(state: State<'_, AppState>) -> Result<Vec<FileInfo>, String> {
     let guard = state.session.lock().unwrap();
-    let s = guard.as_ref().ok_or("Хранилище закрыто")?;
+    let s = guard.as_ref().ok_or("Vault is closed")?;
     Ok(s.store.list().into_iter().map(|(name, size)| FileInfo { name, size }).collect())
 }
 
 #[tauri::command]
 fn add_files(state: State<'_, AppState>, paths: Vec<String>) -> Result<(), String> {
     let mut guard = state.session.lock().unwrap();
-    let s = guard.as_mut().ok_or("Хранилище закрыто")?;
+    let s = guard.as_mut().ok_or("Vault is closed")?;
     for p in paths {
         let pb = PathBuf::from(&p);
         let name = pb
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .ok_or("Некорректное имя файла")?;
+            .ok_or("Invalid file name")?;
         let data = fs::read(&pb).map_err(err)?;
         s.store.put(name, data);
     }
@@ -267,10 +322,10 @@ fn extract_file(
     dest_dir: String,
 ) -> Result<String, String> {
     let guard = state.session.lock().unwrap();
-    let s = guard.as_ref().ok_or("Хранилище закрыто")?;
-    let data = s.store.get(&name).ok_or("Файл не найден")?;
+    let s = guard.as_ref().ok_or("Vault is closed")?;
+    let data = s.store.get(&name).ok_or("File not found")?;
     // Из имени берём только последний компонент — защита от записи вне каталога.
-    let fname = PathBuf::from(&name).file_name().map(|n| n.to_os_string()).ok_or("Некорректное имя")?;
+    let fname = PathBuf::from(&name).file_name().map(|n| n.to_os_string()).ok_or("Invalid name")?;
     let mut out = PathBuf::from(dest_dir);
     out.push(fname);
     fs::write(&out, data).map_err(err)?;
@@ -280,9 +335,9 @@ fn extract_file(
 #[tauri::command]
 fn remove_file(state: State<'_, AppState>, name: String) -> Result<(), String> {
     let mut guard = state.session.lock().unwrap();
-    let s = guard.as_mut().ok_or("Хранилище закрыто")?;
+    let s = guard.as_mut().ok_or("Vault is closed")?;
     if !s.store.remove(&name) {
-        return Err("Файл не найден".into());
+        return Err("File not found".into());
     }
     s.store.save(&mut s.volume).map_err(err)?;
     Ok(())
@@ -312,7 +367,7 @@ fn mount_drive(
     state: State<'_, AppState>,
     vault_path: String, header_path: String, password: String, drive: String,
 ) -> Result<(), String> {
-    require_paid("Монтирование диска")?;
+    require_paid("Mounting the drive")?;
     *state.session.lock().unwrap() = None;
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?
@@ -392,10 +447,332 @@ fn settings_change(
     new_pw: String,
     new_size_mb: u64,
 ) -> Result<(), String> {
-    // This is a stub backend implementation.
-    // Changing credentials requires exposing `Header::change_credentials` in `pv-core`.
-    // Resizing requires truncating/extending the underlying file in `pv-core`.
-    return Err("Backend Error: Vault settings (changing password/resizing) are not yet implemented in pv-core.".to_string());
+    if old_pw.is_empty() {
+        return Err("Current password cannot be empty".into());
+    }
+    if new_pw.is_empty() {
+        return Err("New password cannot be empty".into());
+    }
+
+    let header_path_pb = PathBuf::from(&header_path);
+    let vault_path_pb  = PathBuf::from(&vault_path);
+
+    // 1. Прочитать и разобрать заголовок
+    let header_bytes = fs::read(&header_path_pb).map_err(err)?;
+    let header = Header::decode(&header_bytes).map_err(err)?;
+
+    // 2. Открыть мастер-ключ старым паролем (проверяем, что пароль верный)
+    let master_key = header.open(old_pw.as_bytes(), None)
+        .map_err(|_| "Current password is incorrect".to_string())?;
+
+    // 3. Перезапечатать мастер-ключ с новым паролем (rekey)
+    let new_creds = [Credential::password_only(new_pw.into_bytes())];
+    let new_header_bytes = header.rekey(&master_key, &new_creds, KdfParams::strong())
+        .map_err(err)?;
+
+    // 4. Если запрошен ресайз — расширить файл-контейнер
+    if new_size_mb > 0 {
+        let new_sector_count = (new_size_mb * 1024 * 1024) / SECTOR_SIZE as u64;
+        if new_sector_count == 0 {
+            return Err("New size is too small".into());
+        }
+        // Открываем backend для ресайза
+        let mut backend = FileBackend::open(&vault_path_pb, SECTOR_SIZE).map_err(err)?;
+        backend.grow_to(new_sector_count).map_err(err)?;
+    }
+
+    // 5. Сохранить новый заголовок (атомарно: сначала temp-файл, потом rename)
+    let tmp_path = header_path_pb.with_extension("hdr.tmp");
+    fs::write(&tmp_path, &new_header_bytes).map_err(err)?;
+    fs::rename(&tmp_path, &header_path_pb).map_err(err)?;
+
+    // 6. Закрыть текущую сессию (ключи могли измениться)
+    *state.session.lock().unwrap() = None;
+
+    Ok(())
+}
+
+// --- USB drive enumeration (Windows only) ---
+
+#[derive(Serialize)]
+struct DriveInfo {
+    /// Путь к физическому устройству: `\\\\.\\PhysicalDrive1`
+    path: String,
+    /// Человекочитаемое описание (модель)
+    label: String,
+    /// Полный размер устройства в байтах
+    size_bytes: u64,
+    /// Тип файловой системы на первом разделе: "RAW", "FAT32", "NTFS", "exFAT", "unknown"
+    fs_type: String,
+    /// Является ли устройство съёмным
+    is_removable: bool,
+}
+
+#[tauri::command]
+fn list_usb_drives() -> Result<Vec<DriveInfo>, String> {
+    enumerate_drives()
+}
+
+#[cfg(windows)]
+fn enumerate_drives() -> Result<Vec<DriveInfo>, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::fs::OpenOptions;
+
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+
+    let mut result = Vec::new();
+    let mut access_denied_count = 0;
+
+    for idx in 0..=15u32 {
+        let path = format!("\\\\.\\PhysicalDrive{idx}");
+
+        // Открываем устройство в read-only без буферизации
+        let file = match OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_NO_BUFFERING)
+            .open(&path)
+        {
+            Ok(f) => f,
+            Err(e) => {
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    access_denied_count += 1;
+                }
+                continue; // устройство не существует или нет доступа
+            }
+        };
+
+        // Получаем геометрию и размер
+        let (size_bytes, is_removable) = match query_drive_info(&file) {
+            Some(info) => info,
+            None => continue,
+        };
+
+        // Определяем тип ФС по первым 512 байт (BPB / PBR / MBR)
+        let fs_type = detect_fs_type(&file);
+
+        result.push(DriveInfo {
+            path: path.clone(),
+            label: format!("Drive {} ({:.1} GB)", idx, size_bytes as f64 / 1_073_741_824.0),
+            size_bytes,
+            fs_type,
+            is_removable,
+        });
+    }
+
+    if result.is_empty() && access_denied_count > 0 {
+        return Err("Administrator privileges required. Please restart Panic Vault as Administrator to access Raw Flash Drives.".to_string());
+    }
+
+    Ok(result)
+}
+
+#[cfg(not(windows))]
+fn enumerate_drives() -> Result<Vec<DriveInfo>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(windows)]
+fn query_drive_info(file: &std::fs::File) -> Option<(u64, bool)> {
+    use std::os::windows::io::AsRawHandle;
+
+    let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    let mut returned: u32 = 0;
+
+    // IOCTL_DISK_GET_DRIVE_GEOMETRY_EX (0x000700A0)
+    const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x000700A0;
+    #[repr(C)]
+    struct DiskGeometry {
+        cylinders: i64,
+        media_type: u32,
+        tracks_per_cylinder: u32,
+        sectors_per_track: u32,
+        bytes_per_sector: u32,
+    }
+    #[repr(C)]
+    struct DiskGeometryEx {
+        geometry: DiskGeometry,
+        disk_size: i64,
+        data: [u8; 1],
+    }
+    let mut geom: DiskGeometryEx = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        windows_sys::Win32::System::IO::DeviceIoControl(
+            handle,
+            IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+            std::ptr::null(),
+            0,
+            &mut geom as *mut _ as *mut _,
+            std::mem::size_of::<DiskGeometryEx>() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 { return None; }
+
+    let size = geom.disk_size as u64;
+    // media_type == 11 (RemovableMedia) или 14 (FixedMedia).
+    // Съёмный = не FixedMedia (14).
+    let is_removable = geom.geometry.media_type != 12; // 12 = FixedMedia
+
+    Some((size, is_removable))
+}
+
+#[cfg(windows)]
+fn detect_fs_type(file: &std::fs::File) -> String {
+    use std::os::windows::fs::FileExt;
+
+    // LBA 0: читаем сектор-0 (512 байт)
+    let mut s0 = vec![0u8; 512];
+    if file.seek_read(&mut s0, 0).unwrap_or(0) < 512 {
+        return "unknown".into();
+    }
+
+    // ─── VBR/PBR: прямо с LBA 0 (флешки без MBR, отформатированные «в лоб») ───
+    let oem = &s0[3..11];
+    if oem == b"FAT32   " {
+        return "FAT32".into();
+    }
+    if oem == b"FAT     " || oem == b"MSDOS5.0" {
+        // Различаем FAT16/FAT12 по полю offset 54
+        let fs16 = &s0[54..62];
+        if fs16.starts_with(b"FAT16") { return "FAT16".into(); }
+        if fs16.starts_with(b"FAT12") { return "FAT12".into(); }
+        return "FAT".into();
+    }
+    if oem == b"EXFAT   " {
+        return "exFAT".into();
+    }
+    if oem == b"NTFS    " {
+        return "NTFS".into();
+    }
+
+    // ─── MBR / GPT protective MBR ───────────────────────────────────────────
+    if s0[510] == 0x55 && s0[511] == 0xAA {
+        // Проверяем GPT: protective MBR содержит раздел типа 0xEE
+        // (partition table entries: offset 446, 462, 478, 494; каждые 16 байт)
+        let is_gpt = [446usize, 462, 478, 494]
+            .iter()
+            .any(|&o| s0[o + 4] == 0xEE);
+
+        if is_gpt {
+            // Читаем GPT header на LBA 1 (offset 512)
+            let mut gpt = vec![0u8; 512];
+            if file.seek_read(&mut gpt, 512).unwrap_or(0) >= 92
+                && &gpt[0..8] == b"EFI PART"
+            {
+                // Читаем первый GPT partition entry (LBA 2, offset 1024)
+                // и смотрим GUID типа первого раздела.
+                // Вместо разбора GUID читаем VBR первого раздела.
+                // LBA начала раздела — bytes 32..40 в первой записи (LBA 1024+)
+                let mut entry = vec![0u8; 128];
+                if file.seek_read(&mut entry, 1024).unwrap_or(0) >= 56 {
+                    let start_lba = u64::from_le_bytes(
+                        entry[32..40].try_into().unwrap_or([0;8])
+                    );
+                    if start_lba > 0 {
+                        let mut vbr = vec![0u8; 512];
+                        let off = start_lba * 512;
+                        if file.seek_read(&mut vbr, off).unwrap_or(0) >= 11 {
+                            let vbr_oem = &vbr[3..11];
+                            if vbr_oem == b"FAT32   " { return "GPT+FAT32".into(); }
+                            if vbr_oem == b"FAT     " { return "GPT+FAT16".into(); }
+                            if vbr_oem == b"EXFAT   " { return "GPT+exFAT".into(); }
+                            if vbr_oem == b"NTFS    " { return "GPT+NTFS".into(); }
+                        }
+                    }
+                }
+                return "GPT".into(); // GPT есть, но ФС не опознана
+            }
+        }
+
+        // Обычный MBR: тип первого раздела
+        let part_type = s0[446 + 4];
+        return match part_type {
+            0x0B | 0x0C => "FAT32".into(),
+            0x06 | 0x0E => "FAT16".into(),
+            0x07 => {
+                // 0x07 — может быть и NTFS и exFAT; читаем VBR раздела
+                let lba_start = u32::from_le_bytes(
+                    s0[446+8..446+12].try_into().unwrap_or([0;4])
+                ) as u64;
+                if lba_start > 0 {
+                    let mut vbr = vec![0u8; 512];
+                    if file.seek_read(&mut vbr, lba_start * 512).unwrap_or(0) >= 11 {
+                        if &vbr[3..11] == b"EXFAT   " { return "exFAT".into(); }
+                        if &vbr[3..11] == b"NTFS    " { return "NTFS".into();  }
+                    }
+                }
+                "NTFS/exFAT".into()
+            }
+            0x01 | 0x04 => "FAT12".into(),
+            0x00 => "RAW".into(),
+            0xEE => "GPT".into(),
+            _ => format!("unknown(0x{:02X})", part_type),
+        };
+    }
+
+    // Нет ни VBR ни MBR подписи — сырое устройство или уже под PanicVault
+    "RAW".into()
+}
+
+// --- Raw vault creation (Windows only) ---
+
+#[tauri::command]
+fn create_raw_vault(
+    state: State<'_, AppState>,
+    device_path: String,
+    header_path: String,
+    password: String,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        require_paid("Creating a raw vault")?;
+        if password.is_empty() {
+            return Err("Password cannot be empty".into());
+        }
+        if device_path.is_empty() || header_path.is_empty() {
+            return Err("Device path and header path must be provided".into());
+        }
+
+        let header_path_pb = PathBuf::from(&header_path);
+
+        // Инициализируем RAW-backend: снимаем ФС, получаем доступ к блочному устройству
+        let backend = RawBackend::init_device(&device_path, SECTOR_SIZE)
+            .map_err(|e| format!("Failed to access device: {e}"))?;
+
+        let creds = [Credential::password_only(password.into_bytes())];
+        let (header_bytes, mut volume) =
+            create_volume(&creds, KdfParams::strong(), AppBackend::Raw(backend)).map_err(err)?;
+
+        let store = VaultStore::empty();
+        store.save(&mut volume).map_err(err)?;
+        fs::write(&header_path_pb, &header_bytes).map_err(err)?;
+
+        let vault_path_pb = PathBuf::from(&device_path);
+        *state.session.lock().unwrap() =
+            Some(VaultSession { volume, store, vault_path: vault_path_pb, header_path: header_path_pb });
+
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    Err("Raw device access is only supported on Windows".into())
+}
+
+#[tauri::command]
+fn open_raw_vault(
+    _state: State<'_, AppState>,
+    device_path: String,
+    header_path: String,
+    password: String,
+) -> Result<(), String> {
+    // RAW-хранилище монтируется через pv-mount.exe, который принимает путь устройства
+    // как vault_path. Это команда-прокси для единообразия UI.
+    // pv-mount уже умеет принимать любой путь как vault_path.
+    let _ = (device_path, header_path, password);
+    Err("Open raw vault via mount_drive with device_path as vault_path".into())
 }
 
 fn main() {
@@ -422,6 +799,9 @@ fn main() {
             open_explorer,
             panic_burn_mounted,
             settings_change,
+            list_usb_drives,
+            create_raw_vault,
+            open_raw_vault,
             license_status,
             license_machine_id,
             license_activate,

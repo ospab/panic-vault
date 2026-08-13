@@ -157,31 +157,31 @@ fn trial_paths() -> Vec<PathBuf> {
 
 /// Разобрать и проверить подпись ключа. Не обращается к диску и сети.
 pub fn verify_token(token: &str) -> Result<License, String> {
-    let body = token.trim().strip_prefix(TOKEN_PREFIX).ok_or("Неизвестный формат ключа")?;
-    let (payload_b64, sig_b64) = body.split_once('.').ok_or("Ключ повреждён")?;
+    let body = token.trim().strip_prefix(TOKEN_PREFIX).ok_or("Unknown license key format")?;
+    let (payload_b64, sig_b64) = body.split_once('.').ok_or("License key is malformed")?;
 
-    let payload = B64.decode(payload_b64.trim()).map_err(|_| "Ключ повреждён")?;
-    let sig_bytes = B64.decode(sig_b64.trim()).map_err(|_| "Ключ повреждён")?;
-    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| "Ключ повреждён")?;
+    let payload = B64.decode(payload_b64.trim()).map_err(|_| "License key is malformed")?;
+    let sig_bytes = B64.decode(sig_b64.trim()).map_err(|_| "License key is malformed")?;
+    let sig_arr: [u8; 64] = sig_bytes.try_into().map_err(|_| "License key is malformed")?;
 
-    let vk = public_key().ok_or("В сборке нет корректного публичного ключа")?;
+    let vk = public_key().ok_or("No valid public key embedded in this build")?;
     vk.verify(&payload, &Signature::from_bytes(&sig_arr))
-        .map_err(|_| "Неверная подпись ключа")?;
+        .map_err(|_| "Invalid key signature")?;
 
     let license: License =
-        serde_json::from_slice(&payload).map_err(|_| "Не удалось разобрать данные ключа")?;
+        serde_json::from_slice(&payload).map_err(|_| "Failed to parse license data")?;
 
     if license.product != "panic-vault" {
-        return Err("Ключ выдан для другого продукта".into());
+        return Err("This key was issued for a different product".into());
     }
     if let Some(exp) = license.expires {
         if now() > exp {
-            return Err("Срок действия ключа истёк".into());
+            return Err("This license key has expired".into());
         }
     }
     if let Some(m) = &license.machine {
         if *m != machine_id() {
-            return Err("Ключ привязан к другому компьютеру".into());
+            return Err("This key is bound to a different machine".into());
         }
     }
     Ok(license)
@@ -190,8 +190,8 @@ pub fn verify_token(token: &str) -> Result<License, String> {
 /// Проверить ключ и сохранить его как активированный.
 pub fn activate(token: &str) -> Result<License, String> {
     let license = verify_token(token)?;
-    let path = license_path().ok_or("Нет доступа к каталогу приложения")?;
-    std::fs::write(&path, token.trim().as_bytes()).map_err(|e| format!("Не удалось сохранить: {e}"))?;
+    let path = license_path().ok_or("Cannot access application data directory")?;
+    std::fs::write(&path, token.trim().as_bytes()).map_err(|e| format!("Failed to save license: {e}"))?;
     Ok(license)
 }
 
@@ -199,7 +199,7 @@ pub fn activate(token: &str) -> Result<License, String> {
 pub fn deactivate() -> Result<(), String> {
     if let Some(p) = license_path() {
         if p.exists() {
-            std::fs::remove_file(&p).map_err(|e| format!("Не удалось удалить: {e}"))?;
+            std::fs::remove_file(&p).map_err(|e| format!("Failed to remove license: {e}"))?;
         }
     }
     Ok(())

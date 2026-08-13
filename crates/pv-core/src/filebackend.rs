@@ -47,6 +47,19 @@ impl FileBackend {
         Ok(Self { file, sector_size, sector_count: len / sector_size as u64 })
     }
 
+    /// Увеличить контейнер до `new_sector_count` секторов (только рост, не усечение).
+    pub fn grow_to(&mut self, new_sector_count: u64) -> Result<()> {
+        if new_sector_count < self.sector_count {
+            return Err(Error::Invalid("cannot shrink container"));
+        }
+        let new_len = (self.sector_size as u64)
+            .checked_mul(new_sector_count)
+            .ok_or(Error::Invalid("container size overflow"))?;
+        self.file.set_len(new_len)?;
+        self.sector_count = new_sector_count;
+        Ok(())
+    }
+
     fn offset(&self, index: u64) -> Result<u64> {
         if index >= self.sector_count {
             return Err(Error::Invalid("sector index out of range"));

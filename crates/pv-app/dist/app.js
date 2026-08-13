@@ -200,7 +200,73 @@ $("btn-activate").addEventListener("click", async () => {
 });
 
 $("card-open").addEventListener("click", () => showStep("step-open-vault"));
-$("card-create").addEventListener("click", () => showStep("step-create-vault"));
+$("card-create").addEventListener("click", () => showStep("step-create-mode"));
+
+let isRawMode = false;
+let rawDrives = [];
+let selectedRawDrive = null;
+
+$("card-mode-file").addEventListener("click", () => {
+    isRawMode = false;
+    showStep("step-create-vault");
+});
+
+$("card-mode-raw").addEventListener("click", () => {
+    isRawMode = true;
+    showStep("step-create-raw-drive");
+    refreshDrives();
+});
+
+async function refreshDrives() {
+    const select = $("c_raw_drive");
+    select.innerHTML = '<option value="">Loading drives...</option>';
+    try {
+        rawDrives = await invoke("list_usb_drives");
+        select.innerHTML = '<option value="">-- Select USB Drive --</option>';
+        rawDrives.forEach(d => {
+            const opt = document.createElement("option");
+            opt.value = d.path;
+            opt.textContent = `${d.label} [${d.fs_type}]`;
+            select.appendChild(opt);
+        });
+    } catch (e) {
+        select.innerHTML = '<option value="">Error loading drives</option>';
+        showToast("Error loading drives: " + e, "err");
+    }
+}
+
+$("btn_refresh_drives")?.addEventListener("click", refreshDrives);
+
+$("c_raw_drive")?.addEventListener("change", (e) => {
+    const warn = $("c_raw_warn");
+    const drv = rawDrives.find(d => d.path === e.target.value);
+    if (drv && drv.fs_type !== "RAW" && drv.fs_type !== "unknown") {
+        $("c_raw_fs").textContent = drv.fs_type;
+        warn.classList.remove("hidden");
+    } else {
+        warn.classList.add("hidden");
+    }
+});
+
+$("btn-next-raw-header")?.addEventListener("click", async () => {
+    const val = $("c_raw_drive").value;
+    if (!val) return showToast("Select a drive first", "err");
+    
+    const drv = rawDrives.find(d => d.path === val);
+    if (drv && drv.fs_type !== "RAW" && drv.fs_type !== "unknown") {
+        const confirmed = await showModal(
+            "Format Warning",
+            `Drive ${drv.label} is formatted as ${drv.fs_type}. Overwriting it will DESTROY the filesystem and ALL data on it. Continue?`,
+            "Destroy & Continue",
+            true
+        );
+        if (!confirmed) return;
+    }
+    
+    selectedRawDrive = val;
+    $("c_vault").value = val; // Set the UI field so checkSameDrive works, though device paths like \\.\PhysicalDrive won't have a drive letter
+    showStep("step-create-header");
+});
 
 $("btn-next-o-header").addEventListener("click", () => {
     if (!$("o_vault").value) return showToast("Select a vault file first", "err");
@@ -326,14 +392,22 @@ $("btn_create").addEventListener("click", async () => {
     try {
         showLoading();
         currentPassword = $("c_pw").value;
-        await invoke("create_vault", {
-            vaultPath: $("c_vault").value,
-            headerPath: $("c_header").value,
-            password: $("c_pw").value,
-            sizeMb: parseInt($("c_size").value, 10) || 0,
-        });
+        if (isRawMode) {
+            await invoke("create_raw_vault", {
+                devicePath: selectedRawDrive,
+                headerPath: $("c_header").value,
+                password: $("c_pw").value,
+            });
+        } else {
+            await invoke("create_vault", {
+                vaultPath: $("c_vault").value,
+                headerPath: $("c_header").value,
+                password: $("c_pw").value,
+                sizeMb: parseInt($("c_size").value, 10) || 0,
+            });
+        }
         $("c_pw").value = "";
-        saveRecentVault($("c_vault").value, $("c_header").value);
+        saveRecentVault(isRawMode ? selectedRawDrive : $("c_vault").value, $("c_header").value);
         showToast("Vault created successfully");
         await checkAppState();
     } catch (e) {
@@ -375,6 +449,13 @@ $("btn_mount_ws")?.addEventListener("click", async () => {
         });
         showToast("Vault mounted on drive " + $("ws_drive").value, "ok");
         await checkAppState();
+        
+        // Открываем Explorer, чтобы пользователь видел диск (даже если он скрыт из-за запуска от админа)
+        try {
+            await invoke("open_explorer", { drive: $("ws_drive").value + ":\\" });
+        } catch (e) {
+            console.error("Failed to open explorer", e);
+        }
     } catch (e) {
         showToast(String(e), "err");
     } finally {
@@ -471,10 +552,24 @@ $("btn_settings_save")?.addEventListener("click", async () => {
             headerPath: $("u_header").textContent,
             oldPw: $("set_old_pw").value,
             newPw: $("set_new_pw").value,
-            newSizeMb: parseInt($("set_new_size").value, 10) || 0
+            newSizeMb: parseInt($("set_new_size").value, 10) || 0,
         });
-        showToast("Settings updated successfully", "ok");
+        
+        $("set_old_pw").value = "";
+        currentPassword = $("set_new_pw").value; // update cached password
+        $("set_new_pw").value = "";
+        $("set_new_size").value = "";
+        
         $("settings-overlay").classList.add("hidden");
+        showToast("Settings updated successfully", "ok");
+        
+        // Re-open vault with new password to keep session active
+        await invoke("open_vault", {
+            vaultPath: $("u_vault").textContent,
+            headerPath: $("u_header").textContent,
+            password: currentPassword
+        });
+        await checkAppState();
     } catch (e) {
         showToast(String(e), "err");
     } finally {
@@ -637,8 +732,21 @@ async function checkAppState() {
     }
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
     renderRecentVaults();
-    showStep("step-license");
-    refreshLicense();
+    
+    // Check license status first
+    const st = await refreshLicense();
+    
+    if (st && st.state === "licensed") {
+        // Already licensed — skip license screen entirely
+        await checkAppState();
+    } else if (st && st.state === "trial") {
+        // In trial — show license screen so user is aware, but let them continue
+        showStep("step-license");
+        // Check if vault was open before, but don't navigate away from license screen
+    } else {
+        // Expired or unknown — must see the license screen
+        showStep("step-license");
+    }
 });
