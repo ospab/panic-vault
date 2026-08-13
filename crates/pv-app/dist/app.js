@@ -199,8 +199,55 @@ $("btn-activate").addEventListener("click", async () => {
     }
 });
 
-$("card-open").addEventListener("click", () => showStep("step-open-vault"));
+$("card-open").addEventListener("click", () => showStep("step-open-mode"));
 $("card-create").addEventListener("click", () => showStep("step-create-mode"));
+
+// --- Open flow: file container vs flash drive ---
+let openRawMode = false;
+let openDevice = null;
+
+$("card-open-file").addEventListener("click", () => {
+    openRawMode = false;
+    showStep("step-open-vault");
+});
+$("card-open-raw").addEventListener("click", () => {
+    openRawMode = true;
+    showStep("step-open-raw-drive");
+    refreshOpenDrives();
+});
+
+async function refreshOpenDrives() {
+    const select = $("o_raw_drive");
+    select.innerHTML = '<option value="">Loading…</option>';
+    try {
+        const drives = await invoke("list_usb_drives");
+        select.innerHTML = "";
+        if (!drives.length) {
+            select.innerHTML = '<option value="">No drives found</option>';
+            return;
+        }
+        drives.forEach((d) => {
+            const opt = document.createElement("option");
+            opt.value = d.path;
+            opt.textContent = `${d.label} · ${d.fs_type}`;
+            select.appendChild(opt);
+        });
+        // Автовыбор: первый съёмный (USB) диск — пользователю остаётся подтвердить.
+        const removable = drives.find((d) => d.is_removable);
+        select.value = (removable || drives[0]).path;
+    } catch (e) {
+        select.innerHTML = '<option value="">Error loading drives</option>';
+        showToast(String(e), "err");
+    }
+}
+
+$("btn_refresh_open_drives")?.addEventListener("click", refreshOpenDrives);
+
+$("btn-next-open-raw-header").addEventListener("click", () => {
+    openDevice = $("o_raw_drive").value;
+    if (!openDevice) return showToast("Select a drive first", "err");
+    showStep("step-open-header");
+});
 
 let isRawMode = false;
 let rawDrives = [];
@@ -283,6 +330,8 @@ $("btn-next-c-header").addEventListener("click", () => {
 });
 $("btn-next-c-pw").addEventListener("click", () => {
     if (!$("c_header").value) return showToast("Select a destination for header", "err");
+    const sizeField = $("size-field-container");
+    if (sizeField) sizeField.classList.toggle("hidden", isRawMode);
     showStep("step-create-pw");
 });
 
@@ -580,15 +629,31 @@ $("btn_settings_save")?.addEventListener("click", async () => {
 $("btn_open").addEventListener("click", async () => {
     try {
         showLoading();
-        currentPassword = $("o_pw").value;
-        await invoke("open_vault", {
-            vaultPath: $("o_vault").value,
-            headerPath: $("o_header").value,
-            password: $("o_pw").value,
-        });
-        
-        saveRecentVault($("o_vault").value, $("o_header").value);
-        $("o_pw").value = "";
+        const pw = $("o_pw").value;
+        currentPassword = pw;
+        if (openRawMode) {
+            // Флешка: RAW-том в приложении не открывается — монтируем как диск.
+            const drive = $("ws_drive")?.value || "Z:";
+            await invoke("mount_drive", {
+                vaultPath: openDevice || "auto",
+                headerPath: $("o_header").value,
+                password: pw,
+                drive,
+            });
+            // Показать пути в шапке смонтированного вида (нет in-app сессии).
+            $("u_vault").textContent = openDevice || "Flash drive";
+            $("u_header").textContent = $("o_header").value;
+            $("o_pw").value = "";
+            showToast("Mounted on " + drive, "ok");
+        } else {
+            await invoke("open_vault", {
+                vaultPath: $("o_vault").value,
+                headerPath: $("o_header").value,
+                password: pw,
+            });
+            saveRecentVault($("o_vault").value, $("o_header").value);
+            $("o_pw").value = "";
+        }
         await checkAppState();
     } catch (e) {
         showToast(String(e), "err");
@@ -630,26 +695,32 @@ async function loadFiles() {
     
     for (const f of files) {
         const tr = document.createElement("tr");
+        const ext = f.name.includes('.') ? f.name.split('.').pop().toUpperCase().slice(0, 4) : '·';
         tr.innerHTML = `
-            <td>${escapeHtml(f.name)}</td>
-            <td class="text-right">${formatSize(f.size)}</td>
-            <td class="file-actions"></td>
+            <td>
+                <div class="fn-cell">
+                    <div class="fn-ext">${escapeHtml(ext)}</div>
+                    <span class="fn-name">${escapeHtml(f.name)}</span>
+                </div>
+            </td>
+            <td class="td-right td-size">${formatSize(f.size)}</td>
+            <td class="td-right"><div class="row-actions"></div></td>
         `;
-        
-        const actions = tr.querySelector(".file-actions");
-        
+
+        const actions = tr.querySelector(".row-actions");
+
         const btnExtract = document.createElement("button");
-        btnExtract.className = "btn btn-secondary";
+        btnExtract.className = "row-btn";
         btnExtract.textContent = "Extract";
         btnExtract.onclick = () => extract(f.name);
         actions.appendChild(btnExtract);
-        
+
         const btnDel = document.createElement("button");
-        btnDel.className = "btn btn-secondary";
+        btnDel.className = "row-btn danger";
         btnDel.textContent = "Remove";
         btnDel.onclick = () => removeFile(f.name);
         actions.appendChild(btnDel);
-        
+
         tbody.appendChild(tr);
     }
 }
@@ -750,3 +821,4 @@ document.addEventListener("DOMContentLoaded", async () => {
         showStep("step-license");
     }
 });
+

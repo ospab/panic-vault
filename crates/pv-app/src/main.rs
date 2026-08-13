@@ -440,6 +440,10 @@ fn unmount_drive(state: State<'_, AppState>) -> Result<(), String> {
 
 #[tauri::command]
 fn is_mounted(state: State<'_, AppState>) -> bool {
+    // RAW-маунт живёт в elevated-хелпере (не дочерний процесс) — учитываем и его.
+    if state.raw_mount.lock().unwrap().is_some() {
+        return true;
+    }
     let mut g = state.mount.lock().unwrap();
     g.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(None)))
 }

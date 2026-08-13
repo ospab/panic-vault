@@ -246,13 +246,12 @@ fn enumerate_drives() -> Vec<DriveInfo> {
         };
         let Some((size_bytes, is_removable)) = query_drive_info(&file) else { continue };
         let fs_type = detect_fs_type(&file);
-        out.push(DriveInfo {
-            path,
-            label: format!("Drive {idx} ({:.1} GB)", size_bytes as f64 / 1_073_741_824.0),
-            size_bytes,
-            fs_type,
-            is_removable,
-        });
+        let gb = size_bytes as f64 / 1_073_741_824.0;
+        let label = match query_drive_model(&file) {
+            Some(m) => format!("{m} ({gb:.1} GB)"),
+            None => format!("Disk {idx} ({gb:.1} GB)"),
+        };
+        out.push(DriveInfo { path, label, size_bytes, fs_type, is_removable });
     }
     out
 }
@@ -296,6 +295,52 @@ fn query_drive_info(file: &std::fs::File) -> Option<(u64, bool)> {
     }
     let is_removable = geom.geometry.media_type != 12; // 12 = FixedMedia
     Some((geom.disk_size as u64, is_removable))
+}
+
+/// Модель устройства («Kingston DataTraveler 3.0») через IOCTL_STORAGE_QUERY_PROPERTY.
+#[cfg(windows)]
+fn query_drive_model(file: &std::fs::File) -> Option<String> {
+    use std::os::windows::io::AsRawHandle;
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32, // StorageDeviceProperty = 0
+        query_type: u32,  // PropertyStandardQuery = 0
+        additional: [u8; 1],
+    }
+    let query = StoragePropertyQuery { property_id: 0, query_type: 0, additional: [0] };
+    let mut buf = vec![0u8; 1024];
+    let mut returned: u32 = 0;
+    let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+    let ok = unsafe {
+        windows_sys::Win32::System::IO::DeviceIoControl(
+            handle,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            (&query as *const StoragePropertyQuery).cast(),
+            std::mem::size_of::<StoragePropertyQuery>() as u32,
+            buf.as_mut_ptr().cast(),
+            buf.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    // STORAGE_DEVICE_DESCRIPTOR: VendorIdOffset(u32)@12, ProductIdOffset(u32)@16 — оффсеты
+    // ASCIIZ-строк внутри того же буфера.
+    if ok == 0 || (returned as usize) < 20 {
+        return None;
+    }
+    let read_at = |off: usize| -> String {
+        if off == 0 || off >= buf.len() {
+            return String::new();
+        }
+        let end = buf[off..].iter().position(|&b| b == 0).map_or(buf.len(), |p| off + p);
+        String::from_utf8_lossy(&buf[off..end]).trim().to_string()
+    };
+    let vendor = read_at(u32::from_le_bytes(buf[12..16].try_into().ok()?) as usize);
+    let product = read_at(u32::from_le_bytes(buf[16..20].try_into().ok()?) as usize);
+    let name = format!("{vendor} {product}").split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() { None } else { Some(name) }
 }
 
 #[cfg(windows)]
