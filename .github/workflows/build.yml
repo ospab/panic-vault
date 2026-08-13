@@ -1,0 +1,106 @@
+name: Build
+
+# Windows-only. Runs on demand (Actions → Run workflow) and on version tags.
+# A tag push (vX.Y.Z) also publishes the installer to a GitHub Release.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  test:
+    name: Test core + license
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-test-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-test-
+
+      - name: cargo test
+        run: cargo test -p pv-core -p pv-license
+
+  installer:
+    name: Build NSIS installer
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Tauri CLI
+        run: npm install -g @tauri-apps/cli
+
+      # WinFsp: winfsp-sys links against it; installing here de-risks the build and
+      # matches the runtime dependency. (End users install WinFsp themselves too.)
+      - name: Install WinFsp
+        run: choco install winfsp -y --no-progress
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-installer-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: cargo-installer-
+
+      - name: Build elevated helper (pv-mount)
+        run: cargo build --release -p pv-mount
+
+      - name: Stage helper next to the app (bundled as a resource)
+        run: copy target\release\pv-mount.exe crates\pv-app\pv-mount.exe
+
+      - name: Build installer
+        working-directory: crates/pv-app
+        run: tauri build --bundles nsis
+
+      - name: Collect installer
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem "target\release\bundle\nsis" -Filter *-setup.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $setup) {
+            Write-Error "NSIS installer was not produced"
+            Get-ChildItem "target\release\bundle" -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
+            exit 1
+          }
+          Copy-Item $setup.FullName "PanicVault-setup.exe"
+          Write-Host "installer: $($setup.Name)"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PanicVault-windows-installer
+          path: PanicVault-setup.exe
+          if-no-files-found: error
+
+      - name: Publish to Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: PanicVault-setup.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
