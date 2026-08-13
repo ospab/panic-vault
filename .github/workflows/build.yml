@@ -74,9 +74,13 @@ jobs:
       - name: Stage helper next to the app (bundled as a resource)
         run: copy target\release\pv-mount.exe crates\pv-app\pv-mount.exe
 
+      # Resources + the installer hook live in a SEPARATE config so a plain
+      # `cargo build`/`cargo run` of the app does not require the staged helper
+      # (tauri-build validates resources at compile time). Only this bundling
+      # step, which merges the installer config, needs pv-mount.exe present.
       - name: Build installer
         working-directory: crates/pv-app
-        run: tauri build --bundles nsis
+        run: tauri build --bundles nsis --config tauri.installer.conf.json
 
       - name: Collect installer
         shell: pwsh
