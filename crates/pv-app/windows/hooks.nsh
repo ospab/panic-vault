@@ -25,6 +25,15 @@
     DetailPrint "WARNING: resources\pv-mount.exe is missing; raw-flash mounting will not work."
   ${EndIf}
 
+  ; A drive letter created by an elevated process lives in that elevated token's
+  ; session, and the non-elevated Explorer (and the non-elevated GUI) do not see
+  ; it. Since the raw-flash helper runs elevated, its Z: would be invisible.
+  ; EnableLinkedConnections=1 shares drive letters between the elevated and
+  ; non-elevated tokens of the same user's linked logon (takes effect after a
+  ; reboot). The installer is already elevated, so it can write HKLM here.
+  DetailPrint "Enabling linked connections (so elevated mounts appear in Explorer)..."
+  nsExec::ExecToLog `reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v EnableLinkedConnections /t REG_DWORD /d 1 /f`
+
   ; Registered through PowerShell's ScheduledTasks module rather than
   ; `schtasks /XML`: generating XML from NSIS emits a BOM that schtasks rejects
   ; ("The task XML is malformed"). The cmdlets take the settings as arguments,
