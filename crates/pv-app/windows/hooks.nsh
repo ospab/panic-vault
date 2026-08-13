@@ -1,0 +1,85 @@
+; Registers a Scheduled Task that lets the non-elevated GUI run the raw-device
+; helper (pv-mount.exe) elevated WITHOUT a UAC prompt on every use.
+;
+; Why this lives in the installer, not the app: registering a task that runs
+; elevated is itself a privileged operation. An unprivileged GUI could only
+; create one by raising the very prompt we are trying to remove. The installer
+; already runs elevated (installMode perMachine), so the user consents once — to
+; the install — and never again per raw mount.
+;
+; The task carries no trigger; it exists solely to be started on demand by the
+; GUI via  schtasks /Run /TN "Panic Vault Elevated Helper".
+;
+; The helper (pv-mount.exe) needs raw block access to \\.\PhysicalDriveX, which
+; requires administrator rights; everything file-based in the GUI stays
+; unprivileged.
+
+!macro NSIS_HOOK_POSTINSTALL
+  ; Tauri drops bundled resources under $INSTDIR\resources, but the task points at
+  ; $INSTDIR\pv-mount.exe, so copy the helper up beside the app. CopyFiles takes a
+  ; target DIRECTORY (not a file path) as destination.
+  ${If} ${FileExists} "$INSTDIR\resources\pv-mount.exe"
+    DetailPrint "Placing pv-mount.exe next to the app..."
+    CopyFiles /SILENT "$INSTDIR\resources\pv-mount.exe" "$INSTDIR"
+  ${Else}
+    DetailPrint "WARNING: resources\pv-mount.exe is missing; raw-flash mounting will not work."
+  ${EndIf}
+
+  ; Registered through PowerShell's ScheduledTasks module rather than
+  ; `schtasks /XML`: generating XML from NSIS emits a BOM that schtasks rejects
+  ; ("The task XML is malformed"). The cmdlets take the settings as arguments,
+  ; so nothing is written to disk and there is no encoding to get wrong.
+  ;
+  ; The command is delimited with backticks (NSIS's third quote char) so both
+  ; PowerShell single quotes and the shell's double quotes appear literally.
+  ; $$ is an escaped literal dollar for PowerShell variables.
+  ;
+  ; The helper is invoked as:  pv-mount.exe elevated "%LOCALAPPDATA%\PanicVault\op.json"
+  ; The GUI writes the per-operation request to op.json before starting the task;
+  ; [char]34 quotes the path so a username with a space still resolves. The
+  ; principal is the SID S-1-5-32-545 (BUILTIN\Users) so a per-machine install
+  ; serves every account, not only the installing user; the SID is used because
+  ; the group name is localized. %LOCALAPPDATA% is left unexpanded for Task
+  ; Scheduler to resolve per running user.
+  DetailPrint "Registering the Panic Vault elevated helper task..."
+  nsExec::ExecToLog `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$act = New-ScheduledTaskAction -Execute '$INSTDIR\pv-mount.exe' -Argument ('elevated ' + [char]34 + '%LOCALAPPDATA%\PanicVault\op.json' + [char]34); $$prn = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Highest; $$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel; Register-ScheduledTask -TaskName 'Panic Vault Elevated Helper' -Action $$act -Principal $$prn -Settings $$set -Force | Out-Null"`
+  Pop $R0
+
+  ${If} $R0 == 0
+    ; Registering the task is not enough. The principal decides WHO THE TASK RUNS
+    ; AS; the task's security descriptor decides WHO MAY START IT — and they are
+    ; not the same. A task created by an elevated installer defaults to a DACL
+    ; granting execution to Administrators only, so the unprivileged GUI would get
+    ;   schtasks /Run -> ERROR: Access is denied
+    ; and be forced to prompt every time. Register-ScheduledTask cannot set a
+    ; descriptor, so this goes through the Task Scheduler COM object.
+    ; GA for Administrators (BA) and SYSTEM (SY); GR+GX (read+execute) for
+    ; BUILTIN\Users (BU) — which is what lets a normal user start it unelevated.
+    DetailPrint "Granting users permission to start the helper task..."
+    nsExec::ExecToLog `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$svc = New-Object -ComObject Schedule.Service; $$svc.Connect(); $$t = $$svc.GetFolder('\').GetTask('Panic Vault Elevated Helper'); $$t.SetSecurityDescriptor('D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GRGX;;;BU)', 0)"`
+    Pop $R1
+    ${If} $R1 == 0
+      DetailPrint "Helper task registered; raw-flash mounting will not ask for consent."
+    ${Else}
+      DetailPrint "Task registered but its permissions could not be set (exit $R1)."
+      DetailPrint "Raw-flash operations will ask for consent each time."
+    ${EndIf}
+  ${Else}
+    ; Not fatal: the app still works for file-based vaults; only raw-flash
+    ; operations fall back to a per-use elevation prompt.
+    DetailPrint "Could not register the helper task (exit $R0)."
+    DetailPrint "Panic Vault still works; raw-flash operations will ask for consent."
+  ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_PREUNINSTALL
+  ; Leaving the task behind would point it at a deleted executable, and
+  ; `schtasks /Run` reports success for merely accepting such a request — the
+  ; app would then wait on a helper that never starts.
+  DetailPrint "Removing the Panic Vault elevated helper task..."
+  nsExec::ExecToLog 'schtasks.exe /Delete /TN "Panic Vault Elevated Helper" /F'
+  Pop $R0
+
+  ; Copied up by the install hook, so the uninstaller has no record of it.
+  Delete "$INSTDIR\pv-mount.exe"
+!macroend

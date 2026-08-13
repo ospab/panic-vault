@@ -14,14 +14,43 @@
 use std::io::Read;
 
 use pv_core::{create_volume, Credential, FileBackend, KdfParams, VaultStore};
+use serde::Deserialize;
 
 const SECTOR_SIZE: usize = 4096;
+
+/// Запрос, который GUI кладёт в op.json перед запуском Scheduled Task.
+///
+/// Файл **немедленно затирается** хелпером до выполнения операции — пароль не остаётся на
+/// диске дольше одной операции чтения. (Оговорка: это всё же транзитная запись на диск в
+/// каталоге под ACL пользователя; более строгий вариант — передача секрета через named pipe.)
+#[derive(Deserialize)]
+struct ElevatedOp {
+    op: String,
+    #[serde(default)]
+    device: String,
+    #[serde(default)]
+    header: String,
+    #[serde(default)]
+    drive: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
+    size_mb: u64,
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
 
     match cmd {
+        "elevated" => {
+            // Запускается Scheduled Task с правами администратора. Аргумент — путь к op.json.
+            let path = args.get(2).cloned().unwrap_or_default();
+            if let Err(e) = run_elevated(&path) {
+                eprintln!("ERROR: {e}");
+                std::process::exit(1);
+            }
+        }
         "create" => {
             if args.len() < 6 {
                 eprintln!("usage: pv-mount create <vault.bin> <header> <password> <size_mb>");
@@ -91,4 +120,89 @@ fn create(
 
     println!("CREATED {vault_path} (+ header {header_path}), {size_mb} MB");
     Ok(())
+}
+
+// --- Elevated helper (запускается Scheduled Task с правами администратора) ---
+
+fn run_elevated(args_path: &str) -> Result<(), String> {
+    if args_path.is_empty() {
+        return Err("no op file path".into());
+    }
+    // 1. Прочитать запрос.
+    let raw = std::fs::read(args_path).map_err(|e| format!("read op: {e}"))?;
+    // 2. НЕМЕДЛЕННО затереть файл: пароль не должен пережить одну операцию чтения.
+    shred_file(args_path);
+    // 3. Разобрать и выполнить.
+    let op: ElevatedOp = serde_json::from_slice(&raw).map_err(|e| format!("bad op json: {e}"))?;
+
+    match op.op.as_str() {
+        "create" => {
+            let backend = pv_core::RawBackend::init_device(&op.device, SECTOR_SIZE)
+                .map_err(|e| format!("init device: {e}"))?;
+            let creds = [Credential::password_only(op.password.into_bytes())];
+            let (header_bytes, mut volume) =
+                create_volume(&creds, KdfParams::strong(), backend).map_err(|e| e.to_string())?;
+            VaultStore::empty().save(&mut volume).map_err(|e| e.to_string())?;
+            std::fs::write(&op.header, &header_bytes).map_err(|e| e.to_string())?;
+            let _ = op.size_mb; // у RAW размер задаётся устройством, не параметром
+            println!("CREATED raw vault on {}", op.device);
+            Ok(())
+        }
+        "mount" => {
+            let _host = pv_mount::mount_vault(&op.device, &op.header, &op.password, &op.drive)?;
+            write_pidfile(&op.drive)?;
+            println!("MOUNTED {} at {}", op.device, op.drive);
+            // Держим том смонтированным, пока процесс не убьёт операция unmount.
+            loop {
+                std::thread::park();
+            }
+        }
+        "unmount" => {
+            let pid = read_pidfile(&op.drive)?;
+            // Оба процесса elevated (один пользователь, RunLevel Highest) → можем завершить.
+            // Смерть mount-процесса заставляет WinFsp размонтировать диск.
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/F"])
+                .status();
+            let _ = std::fs::remove_file(pidfile_path(&op.drive));
+            println!("UNMOUNTED {}", op.drive);
+            Ok(())
+        }
+        other => Err(format!("unknown op: {other}")),
+    }
+}
+
+/// Перезаписать файл случайными байтами и удалить (best-effort; на флеше FTL не гарантирует).
+fn shred_file(path: &str) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let mut junk = vec![0u8; meta.len() as usize];
+        let _ = getrandom::getrandom(&mut junk);
+        let _ = std::fs::write(path, &junk);
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+fn state_dir() -> std::path::PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("PanicVault");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn pidfile_path(drive: &str) -> std::path::PathBuf {
+    let letter: String = drive.chars().take_while(char::is_ascii_alphabetic).collect();
+    state_dir().join(format!("mount-{}.pid", letter.to_uppercase()))
+}
+
+fn write_pidfile(drive: &str) -> Result<(), String> {
+    std::fs::write(pidfile_path(drive), std::process::id().to_string())
+        .map_err(|e| format!("write pidfile: {e}"))
+}
+
+fn read_pidfile(drive: &str) -> Result<u32, String> {
+    let s = std::fs::read_to_string(pidfile_path(drive))
+        .map_err(|e| format!("read pidfile: {e}"))?;
+    s.trim().parse::<u32>().map_err(|_| "bad pidfile".to_string())
 }

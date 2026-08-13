@@ -775,6 +775,100 @@ fn open_raw_vault(
     Err("Open raw vault via mount_drive with device_path as vault_path".into())
 }
 
+// --- Elevated helper (Scheduled Task) integration ---
+//
+// Приложение работает БЕЗ прав администратора. Операции с сырым устройством
+// (\\.\PhysicalDriveX) требуют админа, поэтому их выполняет pv-mount.exe, запускаемый через
+// Scheduled Task, которую установщик зарегистрировал один раз (см. windows/hooks.nsh).
+// Так UAC спрашивается только при установке, а не при каждом монтировании.
+
+const HELPER_TASK: &str = "Panic Vault Elevated Helper";
+
+fn op_json_path() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    base.join("PanicVault").join("op.json")
+}
+
+/// Установлена ли задача elevated-хелпера (т.е. поддержка сырых флешек без UAC).
+#[tauri::command]
+fn raw_helper_installed() -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        Command::new("schtasks")
+            .args(["/query", "/tn", HELPER_TASK])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Запросить у elevated-хелпера операцию с сырым устройством: `op` ∈ {"create","mount","unmount"}.
+///
+/// Пишет запрос (с паролем) в op.json и запускает задачу; хелпер немедленно затирает файл.
+/// `schtasks /run` сообщает лишь, стартовала ли задача, но не её результат — успех монтирования
+/// фронтенд проверяет через `drive_ready`.
+#[tauri::command]
+fn raw_helper_run(
+    op: String,
+    device: String,
+    header: String,
+    drive: String,
+    password: String,
+    size_mb: u64,
+) -> Result<(), String> {
+    require_paid("Raw-flash operations")?;
+    let req = serde_json::json!({
+        "op": op, "device": device, "header": header,
+        "drive": drive, "password": password, "size_mb": size_mb,
+    });
+    let path = op_json_path();
+    if let Some(p) = path.parent() {
+        let _ = fs::create_dir_all(p);
+    }
+    fs::write(&path, serde_json::to_vec(&req).map_err(err)?).map_err(err)?;
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let ok = Command::new("schtasks")
+            .args(["/run", "/tn", HELPER_TASK])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            let _ = fs::remove_file(&path); // не оставляем пароль на диске
+            return Err(
+                "Elevated helper task not found. Reinstall Panic Vault to enable raw-flash support."
+                    .into(),
+            );
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fs::remove_file(&path);
+        return Err("Raw device access is only supported on Windows".into());
+    }
+    Ok(())
+}
+
+/// Появился ли смонтированный диск (буква вида `Z:`).
+#[tauri::command]
+fn drive_ready(drive: String) -> bool {
+    let root = format!("{}\\", drive.trim_end_matches(['\\', '/']));
+    std::path::Path::new(&root).exists()
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(AppState::default())
@@ -802,6 +896,9 @@ fn main() {
             list_usb_drives,
             create_raw_vault,
             open_raw_vault,
+            raw_helper_installed,
+            raw_helper_run,
+            drive_ready,
             license_status,
             license_machine_id,
             license_activate,
