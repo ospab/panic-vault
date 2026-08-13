@@ -593,14 +593,23 @@ impl FileSystemContext for VaultFs {
 #[cfg(windows)]
 pub fn find_raw_vault(header_bytes: &[u8], password: &[u8]) -> Option<String> {
     let header = Header::decode(header_bytes).ok()?;
-    let sector_size = header.sector_size as usize;
     let master_key = header.open(password, None).ok()?; // Argon2id один раз
+    find_raw_vault_with_key(&master_key, header.sector_size as usize)
+}
+
+/// Найти устройство по уже выведенному мастер-ключу (без повторного Argon2id).
+///
+/// Скан строго **read-only**: чужие диски (включая системный) только читаются — испортить
+/// их невозможно. Совпадение подтверждается 64-битной магией `PVSTORE` в расшифрованном
+/// секторе 0, поэтому ложное совпадение практически исключено (~2^-64).
+#[cfg(windows)]
+pub fn find_raw_vault_with_key(master_key: &[u8], sector_size: usize) -> Option<String> {
     for idx in 0..=31u32 {
         let path = format!("\\\\.\\PhysicalDrive{idx}");
         let Ok(backend) = RawBackend::open_readonly(&path, sector_size) else {
             continue; // нет такого диска / нет прав — пропускаем
         };
-        let Ok(vol) = EncryptedVolume::new(backend, &master_key) else {
+        let Ok(vol) = EncryptedVolume::new(backend, master_key) else {
             continue;
         };
         if VaultStore::load(&vol).is_ok() {
@@ -635,8 +644,15 @@ pub fn mount_vault(
     let vault_path: &str = if vault_path == "auto" {
         #[cfg(windows)]
         {
-            resolved = find_raw_vault(&header_bytes, password.as_bytes())
-                .ok_or_else(|| "no matching Panic Vault device found on any drive".to_string())?;
+            // 1) Проверяем пароль по заголовку — отдельная понятная ошибка.
+            let master_key = header
+                .open(password.as_bytes(), None)
+                .map_err(|_| "wrong password or corrupt header".to_string())?;
+            // 2) Ищем устройство этим ключом (read-only-скан, чужие диски не трогаем).
+            resolved = find_raw_vault_with_key(&master_key, sector_size).ok_or_else(|| {
+                "vault device not found — is the flash plugged in, and are you running elevated?"
+                    .to_string()
+            })?;
             resolved.as_str()
         }
         #[cfg(not(windows))]
