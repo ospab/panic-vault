@@ -1,824 +1,403 @@
+"use strict";
 const invoke = window.__TAURI__.core.invoke;
 const $ = (id) => document.getElementById(id);
 
-window.togglePassword = function(btn) {
-    const input = btn.previousElementSibling;
-    const eyeOn = btn.querySelector('.eye-on');
-    const eyeOff = btn.querySelector('.eye-off');
-    
-    if (input.type === 'password') {
-        input.type = 'text';
-        eyeOn.classList.add('hidden');
-        eyeOff.classList.remove('hidden');
-    } else {
-        input.type = 'password';
-        eyeOn.classList.remove('hidden');
-        eyeOff.classList.add('hidden');
-    }
+// ── App state (persisted bits survive restart) ──
+const state = {
+  vaultPath: "",
+  headerPath: "",
+  mountDrive: localStorage.getItem("pv.mountDrive") || "",
+  mountHeader: localStorage.getItem("pv.mountHeader") || "",
 };
-
-function onEnter(id, callback) {
-    const el = $(id);
-    if (el) {
-        el.addEventListener("keydown", (e) => {
-            if (e.key === "Enter") callback(e);
-        });
-    }
+function setMount(drive, header) {
+  state.mountDrive = drive || "";
+  state.mountHeader = header || "";
+  if (drive) { localStorage.setItem("pv.mountDrive", drive); localStorage.setItem("pv.mountHeader", header || ""); }
+  else { localStorage.removeItem("pv.mountDrive"); localStorage.removeItem("pv.mountHeader"); }
 }
 
-// Map enter keys for progression
-document.addEventListener("DOMContentLoaded", () => {
-    onEnter("c_vault", () => $("btn-next-c-header")?.click());
-    onEnter("c_header", () => $("btn-next-c-pw")?.click());
-    onEnter("c_pw", () => $("btn_create")?.click());
-    
-    onEnter("o_vault", () => $("btn-next-o-header")?.click());
-    onEnter("o_header", () => $("btn-next-o-pw")?.click());
-    onEnter("o_pw", () => $("btn_open")?.click());
-    
-    onEnter("modal-input", () => $("modal-ok")?.click());
-    
-    onEnter("set_old_pw", () => $("set_new_pw")?.focus());
-    onEnter("set_new_pw", () => $("btn_settings_save")?.click());
+// ── Helpers ──
+function toast(msg, kind) {
+  const box = $("toasts");
+  const t = document.createElement("div");
+  t.className = "toast " + (kind || "");
+  t.textContent = msg;
+  box.appendChild(t);
+  setTimeout(() => { t.style.opacity = "0"; setTimeout(() => t.remove(), 200); }, 3400);
+}
+function loading(on, text) {
+  $("loading-text").textContent = text || "Working…";
+  $("loading").classList.toggle("hidden", !on);
+}
+function confirmDialog(title, body, okText, danger) {
+  return new Promise((resolve) => {
+    $("modal-title").textContent = title;
+    $("modal-body").textContent = body;
+    const ok = $("modal-ok"), cancel = $("modal-cancel");
+    ok.textContent = okText || "Confirm";
+    ok.className = "btn " + (danger ? "danger" : "primary");
+    $("modal").classList.remove("hidden");
+    const done = (v) => { $("modal").classList.add("hidden"); ok.onclick = null; cancel.onclick = null; resolve(v); };
+    ok.onclick = () => done(true);
+    cancel.onclick = () => done(false);
+  });
+}
+
+const SCREENS = ["screen-license", "screen-home", "screen-flow", "screen-vault", "screen-mounted"];
+function showScreen(id) {
+  SCREENS.forEach((s) => $(s).classList.toggle("hidden", s !== id));
+  const pill = $("status-pill");
+  if (id === "screen-vault") { pill.textContent = "Unlocked"; pill.className = "tb-status on"; }
+  else if (id === "screen-mounted") { pill.textContent = "Mounted"; pill.className = "tb-status on"; }
+  else { pill.textContent = "Locked"; pill.className = "tb-status"; }
+}
+function showStep(id) {
+  showScreen("screen-flow");
+  document.querySelectorAll("#screen-flow .step").forEach((s) => s.classList.toggle("hidden", s.id !== id));
+}
+
+function fmtSize(n) {
+  if (n < 1024) return n + " B";
+  if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + " MB";
+  return (n / 1073741824).toFixed(2) + " GB";
+}
+function esc(s) { return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function driveLetter(p) { const m = /^([A-Za-z]):/.exec(p || ""); return m ? m[1].toUpperCase() : null; }
+
+// ── Password eye toggles (delegated) ──
+document.addEventListener("click", (e) => {
+  const eye = e.target.closest("[data-eye]");
+  if (!eye) return;
+  const input = eye.parentElement.querySelector("input");
+  const show = input.type === "password";
+  input.type = show ? "text" : "password";
+  eye.classList.toggle("on", show);
 });
 
-function driveOf(p) {
-    const m = /^([A-Za-z]):/.exec(p || "");
-    return m ? m[1].toUpperCase() : null;
-}
-
-function formatSize(n) {
-    if (n < 1024) return n + " B";
-    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
-    return (n / 1024 / 1024).toFixed(1) + " MB";
-}
-
-function escapeHtml(s) {
-    return s.replace(/[&<>"']/g, (c) =>
-        ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])
-    );
-}
-
-function showToast(message, type = "info") {
-    const container = $("toast-container");
-    const toast = document.createElement("div");
-    toast.className = `toast toast-${type}`;
-    toast.textContent = message;
-    container.appendChild(toast);
-    setTimeout(() => {
-        toast.classList.add("hiding");
-        setTimeout(() => toast.remove(), 300);
-    }, 3000);
-}
-
-function showLoading() {
-    $("loading-overlay").classList.remove("hidden");
-}
-
-function hideLoading() {
-    $("loading-overlay").classList.add("hidden");
-}
-
-function showModal(title, body, okText = "OK", showCancel = false) {
-    return new Promise((resolve) => {
-        $("modal-title").textContent = title;
-        $("modal-body").textContent = body;
-        $("modal-ok").textContent = okText;
-        
-        if (showCancel) {
-            $("modal-cancel").classList.remove("hidden");
-        } else {
-            $("modal-cancel").classList.add("hidden");
-        }
-        
-        $("modal-input-container").classList.add("hidden");
-        $("modal-overlay").classList.remove("hidden");
-        
-        const cleanup = () => {
-            $("modal-ok").removeEventListener("click", onOk);
-            $("modal-cancel").removeEventListener("click", onCancel);
-            $("modal-overlay").classList.add("hidden");
-        };
-        
-        const onOk = () => { cleanup(); resolve(true); };
-        const onCancel = () => { cleanup(); resolve(false); };
-        
-        $("modal-ok").addEventListener("click", onOk);
-        $("modal-cancel").addEventListener("click", onCancel);
-    });
-}
-
-function showPromptModal(title, body) {
-    return new Promise((resolve) => {
-        $("modal-title").textContent = title;
-        $("modal-body").textContent = body;
-        $("modal-ok").textContent = "Confirm";
-        $("modal-cancel").textContent = "Cancel";
-        
-        $("modal-cancel").classList.remove("hidden");
-        $("modal-input-container").classList.remove("hidden");
-        $("modal-input").value = "";
-        $("modal-overlay").classList.remove("hidden");
-        
-        $("modal-input").focus();
-
-        const cleanup = () => {
-            $("modal-ok").removeEventListener("click", onOk);
-            $("modal-cancel").removeEventListener("click", onCancel);
-            $("modal-overlay").classList.add("hidden");
-            $("modal-input-container").classList.add("hidden");
-        };
-        
-        const onOk = () => {
-            cleanup();
-            resolve($("modal-input").value);
-        };
-        
-        const onCancel = () => {
-            cleanup();
-            resolve(null);
-        };
-        
-        $("modal-ok").addEventListener("click", onOk);
-        $("modal-cancel").addEventListener("click", onCancel);
-    });
-}
-
-function showStep(stepId) {
-    document.querySelectorAll(".step").forEach(s => s.classList.add("hidden"));
-    document.querySelectorAll(".view").forEach(v => v.classList.add("hidden"));
-    
-    if (stepId.startsWith("view-")) {
-        $(stepId).classList.remove("hidden");
-        $("flow-container").classList.add("hidden");
-    } else {
-        $("flow-container").classList.remove("hidden");
-        $(stepId).classList.remove("hidden");
-    }
-}
-
-document.querySelectorAll("[data-back]").forEach(btn => {
-    btn.addEventListener("click", () => {
-        showStep(btn.dataset.back);
-    });
+// ── Native path pickers (data-pick) ──
+const PICKERS = {
+  "of-vault":  () => invoke("pick_open_file", { title: "Select vault.bin" }),
+  "of-header": () => invoke("pick_open_file", { title: "Select header (.hdr)" }),
+  "ofl-header":() => invoke("pick_open_file", { title: "Select header (.hdr)" }),
+  "cf-vault":  () => invoke("pick_save_vault"),
+  "cf-header": () => invoke("pick_save_header"),
+  "cfl-header":() => invoke("pick_save_header"),
+};
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-pick]");
+  if (!b) return;
+  const id = b.dataset.pick;
+  try {
+    const p = await PICKERS[id]();
+    if (p) { $(id).value = p; if (id === "cf-vault" || id === "cf-header") checkSameDrive(); }
+  } catch (err) { toast(String(err), "err"); }
 });
 
-// --- License (backed by pv-license: offline Ed25519 verification) ---
+// ── Flow navigation ──
+document.addEventListener("click", (e) => {
+  const g = e.target.closest("[data-goto]");
+  if (g) { showStep(g.dataset.goto); return; }
+  const back = e.target.closest("[data-back]");
+  if (back) {
+    const to = back.dataset.back;
+    if (to === "home") showScreen("screen-home");
+    else showStep(to);
+  }
+});
 
+// ── Drive letters ──
+const LETTERS = ["Z:", "Y:", "X:", "W:", "V:", "U:", "T:", "S:", "R:"];
+function fillLetters(sel) {
+  sel.innerHTML = "";
+  for (const l of LETTERS) { const o = document.createElement("option"); o.value = l; o.textContent = l; sel.appendChild(o); }
+}
+["ofl-letter", "cfl-letter"].forEach((id) => fillLetters($(id)));
+
+// ── Drive enumeration ──
+async function loadDrives(selectId, keepAuto) {
+  const sel = $(selectId);
+  try {
+    loading(true, "Reading drives…");
+    const drives = await invoke("list_usb_drives");
+    loading(false);
+    sel.innerHTML = "";
+    if (keepAuto) { const o = document.createElement("option"); o.value = "auto"; o.textContent = "Auto-detect (recommended)"; sel.appendChild(o); }
+    if (!drives.length && !keepAuto) { const o = document.createElement("option"); o.value = ""; o.textContent = "No devices found"; sel.appendChild(o); }
+    for (const d of drives) {
+      const o = document.createElement("option");
+      o.value = d.path;
+      o.textContent = `${d.label} · ${d.fs_type}${d.is_removable ? "" : " · fixed"}`;
+      sel.appendChild(o);
+    }
+  } catch (err) { loading(false); toast(String(err), "err"); }
+}
+$("ofl-refresh").addEventListener("click", () => loadDrives("ofl-device", true));
+$("cfl-refresh").addEventListener("click", () => loadDrives("cfl-device", false));
+
+// ── License ──
 async function refreshLicense() {
-    try {
-        const st = await invoke("license_status");
-        const el = $("trial-status");
-        if (st.state === "licensed") {
-            el.textContent = `Licensed to ${st.licensee} (${st.edition})`;
-        } else if (st.state === "trial") {
-            el.textContent = `Trial: ${st.days_left}d ${st.hours_left}h left`;
-        } else {
-            el.textContent = st.reason;
-        }
-        $("machine-id").textContent = await invoke("license_machine_id");
-        return st;
-    } catch (e) {
-        $("trial-status").textContent = String(e);
-        return null;
-    }
+  try {
+    const st = await invoke("license_status");
+    const el = $("lic-status");
+    if (st.state === "licensed") el.textContent = `Licensed to ${st.licensee || "you"} · ${st.edition || "pro"}`;
+    else if (st.state === "trial") el.textContent = `Trial — ${st.days_left}d ${st.hours_left}h remaining`;
+    else el.textContent = st.reason || "Trial expired";
+    $("machine-id").textContent = await invoke("license_machine_id");
+    return st;
+  } catch (err) { $("lic-status").textContent = String(err); return null; }
+}
+$("lic-activate").addEventListener("click", async () => {
+  const key = $("lic-key").value.trim();
+  if (!key) return toast("Enter a license key", "err");
+  try {
+    const st = await invoke("license_activate", { key });
+    $("lic-key").value = "";
+    toast(`Activated: ${st.licensee || "licensed"}`, "ok");
+    await refreshLicense();
+    showScreen("screen-home");
+  } catch (err) { toast(String(err), "err"); }
+});
+$("lic-continue").addEventListener("click", () => showScreen("screen-home"));
+$("home-license").addEventListener("click", async () => { await refreshLicense(); showScreen("screen-license"); });
+
+// ── Home ──
+$("home-open").addEventListener("click", () => showStep("s-open-type"));
+$("home-create").addEventListener("click", () => showStep("s-create-type"));
+
+// Recents
+function loadRecents() {
+  let list = [];
+  try { list = JSON.parse(localStorage.getItem("pv.recents") || "[]"); } catch { list = []; }
+  const wrap = $("recent-wrap"), box = $("recent-list");
+  box.innerHTML = "";
+  if (!list.length) { wrap.classList.add("hidden"); return; }
+  wrap.classList.remove("hidden");
+  for (const r of list.slice(0, 5)) {
+    const el = document.createElement("div");
+    el.className = "recent-item";
+    el.innerHTML = `<span class="r-name">${esc(r.vault)}</span><span class="r-tag">${r.kind}</span>`;
+    el.onclick = () => {
+      if (r.kind === "file") { showStep("s-open-file"); $("of-vault").value = r.vault; $("of-header").value = r.header || ""; }
+      else { showStep("s-open-flash"); $("ofl-header").value = r.header || ""; }
+    };
+    box.appendChild(el);
+  }
+}
+function pushRecent(kind, vault, header) {
+  let list = [];
+  try { list = JSON.parse(localStorage.getItem("pv.recents") || "[]"); } catch { list = []; }
+  list = list.filter((r) => r.vault !== vault);
+  list.unshift({ kind, vault, header });
+  localStorage.setItem("pv.recents", JSON.stringify(list.slice(0, 8)));
 }
 
-$("btn-continue-trial").addEventListener("click", () => showStep("step-action-select"));
-$("btn-activate").addEventListener("click", async () => {
-    const key = $("license-key").value.trim();
-    if (!key) return showToast("Enter a license key", "err");
-    try {
-        const st = await invoke("license_activate", { key });
-        $("license-key").value = "";
-        showToast(`Activated: ${st.licensee}`, "ok");
-        await refreshLicense();
-        showStep("step-action-select");
-    } catch (e) {
-        showToast(String(e), "err");
-    }
+// ── Open: file ──
+$("of-open").addEventListener("click", async () => {
+  const vault = $("of-vault").value, header = $("of-header").value, pw = $("of-pw").value;
+  if (!vault || !header) return toast("Select the vault and header files", "err");
+  try {
+    loading(true, "Opening vault…");
+    await invoke("open_vault", { vaultPath: vault, headerPath: header, password: pw });
+    loading(false);
+    $("of-pw").value = "";
+    pushRecent("file", vault, header);
+    await showVault();
+  } catch (err) { loading(false); toast(String(err), "err"); }
+});
+$("of-mount").addEventListener("click", () => doMount($("of-vault").value, $("of-header").value, $("of-pw").value, "Z:", "of-pw"));
+
+// ── Open: flash ──
+$("ofl-mount").addEventListener("click", () => {
+  const dev = $("ofl-device").value || "auto";
+  doMount(dev, $("ofl-header").value, $("ofl-pw").value, $("ofl-letter").value, "ofl-pw");
 });
 
-$("card-open").addEventListener("click", () => showStep("step-open-mode"));
-$("card-create").addEventListener("click", () => showStep("step-create-mode"));
-
-// --- Open flow: file container vs flash drive ---
-let openRawMode = false;
-let openDevice = null;
-
-$("card-open-file").addEventListener("click", () => {
-    openRawMode = false;
-    showStep("step-open-vault");
-});
-$("card-open-raw").addEventListener("click", () => {
-    openRawMode = true;
-    showStep("step-open-raw-drive");
-    refreshOpenDrives();
-});
-
-async function refreshOpenDrives() {
-    const select = $("o_raw_drive");
-    select.innerHTML = '<option value="">Loading…</option>';
-    try {
-        const drives = await invoke("list_usb_drives");
-        select.innerHTML = "";
-        if (!drives.length) {
-            select.innerHTML = '<option value="">No drives found</option>';
-            return;
-        }
-        drives.forEach((d) => {
-            const opt = document.createElement("option");
-            opt.value = d.path;
-            opt.textContent = `${d.label} · ${d.fs_type}`;
-            select.appendChild(opt);
-        });
-        // Автовыбор: первый съёмный (USB) диск — пользователю остаётся подтвердить.
-        const removable = drives.find((d) => d.is_removable);
-        select.value = (removable || drives[0]).path;
-    } catch (e) {
-        select.innerHTML = '<option value="">Error loading drives</option>';
-        showToast(String(e), "err");
-    }
+async function doMount(vaultPath, header, pw, drive, pwField) {
+  if (!vaultPath || !header) return toast("Select the device/vault and header", "err");
+  try {
+    loading(true, "Mounting…");
+    await invoke("mount_drive", { vaultPath, headerPath: header, password: pw, drive });
+    loading(false);
+    if (pwField) $(pwField).value = "";
+    pushRecent(vaultPath.startsWith("\\\\") || vaultPath === "auto" ? "flash" : "file", vaultPath, header);
+    setMount(drive, header);
+    showMounted(drive);
+  } catch (err) { loading(false); toast(String(err), "err"); }
 }
 
-$("btn_refresh_open_drives")?.addEventListener("click", refreshOpenDrives);
-
-$("btn-next-open-raw-header").addEventListener("click", () => {
-    openDevice = $("o_raw_drive").value;
-    if (!openDevice) return showToast("Select a drive first", "err");
-    showStep("step-open-header");
-});
-
-let isRawMode = false;
-let rawDrives = [];
-let selectedRawDrive = null;
-
-$("card-mode-file").addEventListener("click", () => {
-    isRawMode = false;
-    showStep("step-create-vault");
-});
-
-$("card-mode-raw").addEventListener("click", () => {
-    isRawMode = true;
-    showStep("step-create-raw-drive");
-    refreshDrives();
-});
-
-async function refreshDrives() {
-    const select = $("c_raw_drive");
-    select.innerHTML = '<option value="">Loading drives...</option>';
-    try {
-        rawDrives = await invoke("list_usb_drives");
-        select.innerHTML = '<option value="">-- Select USB Drive --</option>';
-        rawDrives.forEach(d => {
-            const opt = document.createElement("option");
-            opt.value = d.path;
-            opt.textContent = `${d.label} [${d.fs_type}]`;
-            select.appendChild(opt);
-        });
-    } catch (e) {
-        select.innerHTML = '<option value="">Error loading drives</option>';
-        showToast("Error loading drives: " + e, "err");
-    }
-}
-
-$("btn_refresh_drives")?.addEventListener("click", refreshDrives);
-
-$("c_raw_drive")?.addEventListener("change", (e) => {
-    const warn = $("c_raw_warn");
-    const drv = rawDrives.find(d => d.path === e.target.value);
-    if (drv && drv.fs_type !== "RAW" && drv.fs_type !== "unknown") {
-        $("c_raw_fs").textContent = drv.fs_type;
-        warn.classList.remove("hidden");
-    } else {
-        warn.classList.add("hidden");
-    }
-});
-
-$("btn-next-raw-header")?.addEventListener("click", async () => {
-    const val = $("c_raw_drive").value;
-    if (!val) return showToast("Select a drive first", "err");
-    
-    const drv = rawDrives.find(d => d.path === val);
-    if (drv && drv.fs_type !== "RAW" && drv.fs_type !== "unknown") {
-        const confirmed = await showModal(
-            "Format Warning",
-            `Drive ${drv.label} is formatted as ${drv.fs_type}. Overwriting it will DESTROY the filesystem and ALL data on it. Continue?`,
-            "Destroy & Continue",
-            true
-        );
-        if (!confirmed) return;
-    }
-    
-    selectedRawDrive = val;
-    $("c_vault").value = val; // Set the UI field so checkSameDrive works, though device paths like \\.\PhysicalDrive won't have a drive letter
-    showStep("step-create-header");
-});
-
-$("btn-next-o-header").addEventListener("click", () => {
-    if (!$("o_vault").value) return showToast("Select a vault file first", "err");
-    showStep("step-open-header");
-});
-$("btn-next-o-pw").addEventListener("click", () => {
-    if (!$("o_header").value) return showToast("Select a header file first", "err");
-    showStep("step-open-pw");
-});
-
-$("btn-next-c-header").addEventListener("click", () => {
-    if (!$("c_vault").value) return showToast("Select a destination for vault", "err");
-    showStep("step-create-header");
-});
-$("btn-next-c-pw").addEventListener("click", () => {
-    if (!$("c_header").value) return showToast("Select a destination for header", "err");
-    const sizeField = $("size-field-container");
-    if (sizeField) sizeField.classList.toggle("hidden", isRawMode);
-    showStep("step-create-pw");
-});
-
+// ── Create: file ──
 function checkSameDrive() {
-    const v = driveOf($("c_vault").value);
-    const h = driveOf($("c_header").value);
-    const warn = $("c_warn");
-    if (v && h && v === h) {
-        warn.classList.remove("hidden");
-    } else {
-        warn.classList.add("hidden");
-    }
+  const v = driveLetter($("cf-vault").value), h = driveLetter($("cf-header").value);
+  $("cf-warn").classList.toggle("hidden", !(v && h && v === h));
 }
-$("c_vault").addEventListener("input", checkSameDrive);
-$("c_header").addEventListener("input", checkSameDrive);
-
-$("c_pw").addEventListener("input", (e) => {
-    const pw = e.target.value;
-    const bar = $("password-strength-bar");
-    if (!pw) {
-        bar.style.width = "0%";
-        bar.style.backgroundColor = "transparent";
-        return;
-    }
-    let score = 0;
-    if (pw.length > 5) score++;
-    if (pw.length > 9) score++;
-    if (/[A-Z]/.test(pw)) score++;
-    if (/[0-9]/.test(pw)) score++;
-    if (/[^A-Za-z0-9]/.test(pw)) score++;
-
-    let pct = "20%";
-    let color = "var(--danger-color)";
-    if (score === 2) { pct = "40%"; color = "#fb8c00"; }
-    else if (score === 3) { pct = "60%"; color = "#fdd835"; }
-    else if (score === 4) { pct = "80%"; color = "#7cb342"; }
-    else if (score >= 5) { pct = "100%"; color = "var(--success-color)"; }
-    
-    bar.style.width = pct;
-    bar.style.backgroundColor = color;
+$("cf-pw").addEventListener("input", (e) => {
+  const pw = e.target.value; let score = 0;
+  if (pw.length > 7) score++; if (pw.length > 11) score++;
+  if (/[A-Z]/.test(pw) && /[a-z]/.test(pw)) score++;
+  if (/[0-9]/.test(pw)) score++; if (/[^A-Za-z0-9]/.test(pw)) score++;
+  const pct = [0, 20, 40, 60, 80, 100][score];
+  const col = score <= 1 ? "var(--danger)" : score <= 3 ? "#e0a03a" : "var(--ok)";
+  const bar = $("cf-meter"); bar.style.width = pct + "%"; bar.style.background = pw ? col : "transparent";
+});
+$("cf-create").addEventListener("click", async () => {
+  const vault = $("cf-vault").value, header = $("cf-header").value, pw = $("cf-pw").value;
+  const size = parseInt($("cf-size").value, 10) || 0;
+  if (!vault || !header) return toast("Choose vault and header locations", "err");
+  if (!pw) return toast("Set a password", "err");
+  if (size < 1) return toast("Size must be at least 1 MB", "err");
+  try {
+    loading(true, "Creating vault…");
+    await invoke("create_vault", { vaultPath: vault, headerPath: header, password: pw, sizeMb: size });
+    loading(false);
+    $("cf-pw").value = "";
+    pushRecent("file", vault, header);
+    toast("Vault created", "ok");
+    await showVault();
+  } catch (err) { loading(false); toast(String(err), "err"); }
 });
 
-const pickers = {
-    c_vault_save: async () => setVal("c_vault", await invoke("pick_save_vault")),
-    c_header_save: async () => setVal("c_header", await invoke("pick_save_header")),
-    o_vault_open: async () => setVal("o_vault", await invoke("pick_open_file", { title: "Select vault.bin" })),
-    o_header_open: async () => setVal("o_header", await invoke("pick_open_file", { title: "Select header" })),
-};
+// ── Create: flash ──
+$("cfl-create").addEventListener("click", async () => {
+  const dev = $("cfl-device").value, header = $("cfl-header").value, pw = $("cfl-pw").value, letter = $("cfl-letter").value;
+  if (!dev) return toast("Select a device", "err");
+  if (!header) return toast("Choose a header location (off the flash)", "err");
+  if (!pw) return toast("Set a password", "err");
+  const ok = await confirmDialog("Erase this device?", `Everything on ${dev} will be permanently erased and replaced with an encrypted vault. This cannot be undone.`, "Erase and create", true);
+  if (!ok) return;
+  try {
+    loading(true, "Erasing and creating… this can take a while");
+    await invoke("create_raw_vault", { devicePath: dev, headerPath: header, password: pw });
+    loading(true, "Mounting…");
+    await invoke("mount_drive", { vaultPath: dev, headerPath: header, password: pw, drive: letter });
+    loading(false);
+    $("cfl-pw").value = "";
+    pushRecent("flash", dev, header);
+    setMount(letter, header);
+    toast("Vault created and mounted", "ok");
+    showMounted(letter);
+  } catch (err) { loading(false); toast(String(err), "err"); }
+});
 
-const RECENT_KEY = "pv_recent_vaults";
-
-function saveRecentVault(vaultPath, headerPath) {
-    if (!vaultPath || !headerPath) return;
-    let recents = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
-    recents = recents.filter(r => r.vault !== vaultPath || r.header !== headerPath);
-    recents.unshift({ vault: vaultPath, header: headerPath, name: vaultPath.split(/[\\/]/).pop() });
-    if (recents.length > 5) recents.pop();
-    localStorage.setItem(RECENT_KEY, JSON.stringify(recents));
-    renderRecentVaults();
+// ── Vault screen (in-app file manager) ──
+async function showVault() {
+  try {
+    const st = await invoke("status");
+    if (!st.open) return checkState();
+    state.vaultPath = st.vault_path; state.headerPath = st.header_path;
+    $("v-vault").textContent = st.vault_path;
+    $("v-header").textContent = st.header_path;
+    showScreen("screen-vault");
+    await loadFiles();
+  } catch (err) { toast(String(err), "err"); }
 }
-
-function renderRecentVaults() {
-    const recents = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]");
-    const container = $("recent-vaults-container");
-    const list = $("recent-vaults-list");
-    
-    if (recents.length === 0) {
-        if (container) container.classList.add("hidden");
-        return;
-    }
-    
-    if (container) container.classList.remove("hidden");
-    if (list) list.innerHTML = "";
-    
-    recents.forEach(r => {
-        const item = document.createElement("div");
-        item.className = "recent-vault-item";
-        item.innerHTML = `
-            <div style="flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-                <div style="font-weight: 500; color: var(--text-primary); margin-bottom: 2px;">${escapeHtml(r.name)}</div>
-                <div style="font-size: 12px; color: var(--text-muted);">${escapeHtml(r.vault)}</div>
-            </div>
-            <button class="btn btn-secondary" style="padding: 6px 12px; font-size: 13px;">Open</button>
-        `;
-        item.querySelector("button").addEventListener("click", () => {
-            $("o_vault").value = r.vault;
-            $("o_header").value = r.header;
-            $("o_pw").value = "";
-            showStep("step-open-pw");
-        });
-        list.appendChild(item);
-    });
-}
-
-document.querySelectorAll("[data-pick]").forEach((b) => {
-    b.addEventListener("click", () => pickers[b.dataset.pick]());
-});
-
-function setVal(id, val) {
-    if (val) {
-        $(id).value = val;
-        checkSameDrive();
-    }
-}
-
-$("btn_create").addEventListener("click", async () => {
-    try {
-        showLoading();
-        currentPassword = $("c_pw").value;
-        if (isRawMode) {
-            await invoke("create_raw_vault", {
-                devicePath: selectedRawDrive,
-                headerPath: $("c_header").value,
-                password: $("c_pw").value,
-            });
-        } else {
-            await invoke("create_vault", {
-                vaultPath: $("c_vault").value,
-                headerPath: $("c_header").value,
-                password: $("c_pw").value,
-                sizeMb: parseInt($("c_size").value, 10) || 0,
-            });
-        }
-        $("c_pw").value = "";
-        saveRecentVault(isRawMode ? selectedRawDrive : $("c_vault").value, $("c_header").value);
-        showToast("Vault created successfully");
-        await checkAppState();
-    } catch (e) {
-        showToast(String(e), "err");
-    } finally {
-        hideLoading();
-    }
-});
-
-// Shared state to know if we are mounted
-let isVaultMounted = false;
-let currentPassword = "";
-
-$("btn_mount_ws")?.addEventListener("click", async () => {
-    try {
-        // Since we are unlocking in app, the header and vault paths are available via the UI spans, 
-        // but we don't have the password anymore.
-        // Wait, mount_drive requires password! 
-        // If we want to mount from in-app, we MUST ask for password again, OR we can store it temporarily.
-        // Let's ask for the password to mount using our custom modal!
-        let pw = currentPassword;
-        if (!pw) {
-            pw = await showPromptModal(
-                "Mount Drive",
-                "Please re-enter your password to authorize mounting the drive:"
-            );
-        }
-        
-        if (!pw) {
-            return;
-        }
-
-        showLoading();
-        await invoke("mount_drive", {
-            vaultPath: $("u_vault").textContent,
-            headerPath: $("u_header").textContent,
-            password: pw,
-            drive: $("ws_drive").value,
-        });
-        showToast("Vault mounted on drive " + $("ws_drive").value, "ok");
-        await checkAppState();
-        
-        // Открываем Explorer, чтобы пользователь видел диск (даже если он скрыт из-за запуска от админа)
-        try {
-            await invoke("open_explorer", { drive: $("ws_drive").value + ":\\" });
-        } catch (e) {
-            console.error("Failed to open explorer", e);
-        }
-    } catch (e) {
-        showToast(String(e), "err");
-    } finally {
-        hideLoading();
-    }
-});
-
-$("btn_unmount_ws")?.addEventListener("click", async () => {
-    try {
-        showLoading();
-        await invoke("unmount_drive");
-        
-        // Re-open in app seamlessly!
-        if (currentPassword && $("u_vault").textContent && $("u_header").textContent) {
-            try {
-                await invoke("open_vault", {
-                    vaultPath: $("u_vault").textContent,
-                    headerPath: $("u_header").textContent,
-                    password: currentPassword
-                });
-                showToast("Vault returned to App", "ok");
-            } catch(e) {
-                showToast("Failed to re-open vault in app: " + e, "err");
-            }
-        }
-        
-        await checkAppState();
-    } catch (e) {
-        showToast(String(e), "err");
-    } finally {
-        hideLoading();
-    }
-});
-
-$("btn_open_explorer_ws")?.addEventListener("click", async () => {
-    const drive = $("ws_mounted_drive").textContent;
-    await invoke("open_explorer", { drive }).catch(e => showToast(String(e), "err"));
-});
-
-$("btn_lock").addEventListener("click", async () => {
-    currentPassword = "";
-    if (isVaultMounted) {
-        await invoke("unmount_drive");
-        showToast("Unmounted and Locked", "ok");
-    } else {
-        await invoke("lock_vault");
-        showToast("Vault locked", "ok");
-    }
-    await checkAppState();
-});
-
-$("btn_panic").addEventListener("click", async () => {
-    const confirmed = await showModal(
-        "Critical Action", 
-        "Are you sure you want to BURN the header? Data will be permanently inaccessible without it. This action is irreversible.", 
-        "Burn Header", 
-        true
-    );
-    if (!confirmed) return;
-    
-    currentPassword = "";
-    try {
-        showLoading();
-        if (isVaultMounted) {
-            await invoke("panic_burn_mounted", { headerPath: $("u_header").textContent });
-        } else {
-            await invoke("panic_burn");
-        }
-        showToast("Header destroyed, session killed", "err");
-        await checkAppState();
-    } catch (e) {
-        showToast(String(e), "err");
-    } finally {
-        hideLoading();
-    }
-});
-
-$("btn_settings")?.addEventListener("click", () => {
-    $("set_old_pw").value = "";
-    $("set_new_pw").value = "";
-    $("set_new_size").value = "";
-    $("settings-overlay").classList.remove("hidden");
-});
-
-$("btn_settings_close")?.addEventListener("click", () => {
-    $("settings-overlay").classList.add("hidden");
-});
-
-$("btn_settings_save")?.addEventListener("click", async () => {
-    try {
-        showLoading();
-        await invoke("settings_change", {
-            vaultPath: $("u_vault").textContent,
-            headerPath: $("u_header").textContent,
-            oldPw: $("set_old_pw").value,
-            newPw: $("set_new_pw").value,
-            newSizeMb: parseInt($("set_new_size").value, 10) || 0,
-        });
-        
-        $("set_old_pw").value = "";
-        currentPassword = $("set_new_pw").value; // update cached password
-        $("set_new_pw").value = "";
-        $("set_new_size").value = "";
-        
-        $("settings-overlay").classList.add("hidden");
-        showToast("Settings updated successfully", "ok");
-        
-        // Re-open vault with new password to keep session active
-        await invoke("open_vault", {
-            vaultPath: $("u_vault").textContent,
-            headerPath: $("u_header").textContent,
-            password: currentPassword
-        });
-        await checkAppState();
-    } catch (e) {
-        showToast(String(e), "err");
-    } finally {
-        hideLoading();
-    }
-});
-
-$("btn_open").addEventListener("click", async () => {
-    try {
-        showLoading();
-        const pw = $("o_pw").value;
-        currentPassword = pw;
-        if (openRawMode) {
-            // Флешка: RAW-том в приложении не открывается — монтируем как диск.
-            const drive = $("ws_drive")?.value || "Z:";
-            await invoke("mount_drive", {
-                vaultPath: openDevice || "auto",
-                headerPath: $("o_header").value,
-                password: pw,
-                drive,
-            });
-            // Показать пути в шапке смонтированного вида (нет in-app сессии).
-            $("u_vault").textContent = openDevice || "Flash drive";
-            $("u_header").textContent = $("o_header").value;
-            $("o_pw").value = "";
-            showToast("Mounted on " + drive, "ok");
-        } else {
-            await invoke("open_vault", {
-                vaultPath: $("o_vault").value,
-                headerPath: $("o_header").value,
-                password: pw,
-            });
-            saveRecentVault($("o_vault").value, $("o_header").value);
-            $("o_pw").value = "";
-        }
-        await checkAppState();
-    } catch (e) {
-        showToast(String(e), "err");
-    } finally {
-        hideLoading();
-    }
-});
-
-$("btn_add").addEventListener("click", async () => {
-    try {
-        const paths = await invoke("pick_files");
-        if (paths && paths.length > 0) {
-            showLoading();
-            await invoke("add_files", { paths });
-            await loadFiles();
-            showToast("Files added successfully", "ok");
-        }
-    } catch (e) {
-        showToast(String(e), "err");
-    } finally {
-        hideLoading();
-    }
-});
-
 async function loadFiles() {
-    const files = await invoke("list_files");
-    const tbody = $("filelist");
-    tbody.innerHTML = "";
-    
-    if (files.length === 0) {
-        $("empty-state").classList.remove("hidden");
-        $("file-table-elem").classList.add("hidden");
-    } else {
-        $("empty-state").classList.add("hidden");
-        $("file-table-elem").classList.remove("hidden");
-    }
-    
-    $("u_count").textContent = `${files.length} items`;
-    
-    for (const f of files) {
-        const tr = document.createElement("tr");
-        const ext = f.name.includes('.') ? f.name.split('.').pop().toUpperCase().slice(0, 4) : '·';
-        tr.innerHTML = `
-            <td>
-                <div class="fn-cell">
-                    <div class="fn-ext">${escapeHtml(ext)}</div>
-                    <span class="fn-name">${escapeHtml(f.name)}</span>
-                </div>
-            </td>
-            <td class="td-right td-size">${formatSize(f.size)}</td>
-            <td class="td-right"><div class="row-actions"></div></td>
-        `;
-
-        const actions = tr.querySelector(".row-actions");
-
-        const btnExtract = document.createElement("button");
-        btnExtract.className = "row-btn";
-        btnExtract.textContent = "Extract";
-        btnExtract.onclick = () => extract(f.name);
-        actions.appendChild(btnExtract);
-
-        const btnDel = document.createElement("button");
-        btnDel.className = "row-btn danger";
-        btnDel.textContent = "Remove";
-        btnDel.onclick = () => removeFile(f.name);
-        actions.appendChild(btnDel);
-
-        tbody.appendChild(tr);
-    }
+  const files = await invoke("list_files");
+  const tb = $("v-files"); tb.innerHTML = "";
+  $("v-empty").classList.toggle("hidden", files.length > 0);
+  $("v-count").textContent = files.length + (files.length === 1 ? " file" : " files");
+  for (const f of files) {
+    const tr = document.createElement("tr");
+    tr.innerHTML = `<td class="name">${esc(f.name)}</td><td class="r">${fmtSize(f.size)}</td><td class="acts"></td>`;
+    const acts = tr.querySelector(".acts");
+    const ex = document.createElement("button"); ex.className = "btn subtle"; ex.textContent = "Extract"; ex.onclick = () => extract(f.name); acts.appendChild(ex);
+    const rm = document.createElement("button"); rm.className = "btn ghost"; rm.textContent = "Remove"; rm.onclick = () => removeFile(f.name); acts.appendChild(rm);
+    tb.appendChild(tr);
+  }
 }
-
+$("v-add").addEventListener("click", async () => {
+  try {
+    const paths = await invoke("pick_files");
+    if (!paths || !paths.length) return;
+    loading(true, "Adding files…");
+    await invoke("add_files", { paths });
+    loading(false);
+    toast(`${paths.length} file(s) added`, "ok");
+    await loadFiles();
+  } catch (err) { loading(false); toast(String(err), "err"); }
+});
 async function extract(name) {
-    try {
-        const dir = await invoke("pick_dest_dir");
-        if (!dir) return;
-        const out = await invoke("extract_file", { name, destDir: dir });
-        showToast(`Extracted to: ${out}`);
-    } catch (e) {
-        showToast(String(e), "err");
-    }
+  try {
+    const dir = await invoke("pick_dest_dir");
+    if (!dir) return;
+    const out = await invoke("extract_file", { name, destDir: dir });
+    toast("Extracted to " + out, "ok");
+  } catch (err) { toast(String(err), "err"); }
 }
-
 async function removeFile(name) {
-    const confirmed = await showModal(
-        "Remove File", 
-        `Are you sure you want to remove "${name}" from the vault?`, 
-        "Remove", 
-        true
-    );
-    if (!confirmed) return;
-    
-    try {
-        await invoke("remove_file", { name });
-        await loadFiles();
-    } catch (e) {
-        showToast(String(e), "err");
-    }
+  const ok = await confirmDialog("Remove file", `Remove "${name}" from the vault?`, "Remove", true);
+  if (!ok) return;
+  try { await invoke("remove_file", { name }); await loadFiles(); }
+  catch (err) { toast(String(err), "err"); }
 }
-
-
-async function checkAppState() {
-    try {
-        const mounted = await invoke("is_mounted").catch(() => false);
-        isVaultMounted = mounted;
-        
-        const st = await invoke("status").catch(() => null);
-
-        // We combine the view: if mounted OR open in app, we show view-unlocked
-        if (mounted || (st && st.open)) {
-            showStep("view-unlocked");
-            
-            $("statusline").textContent = mounted ? "Mounted" : "Unlocked";
-            $("statusline").style.color = "var(--success-color)";
-            
-            // Populate vault/header from either source
-            if (st && st.open) {
-                $("u_vault").textContent = st.vault_path;
-                $("u_header").textContent = st.header_path;
-            } else {
-                // If the app restarted and we only know it's mounted, we might not have paths.
-                if (!$("u_vault").textContent) {
-                    $("u_vault").textContent = $("o_vault").value || "Unknown (Mounted)";
-                    $("u_header").textContent = $("o_header").value || "Unknown (Mounted)";
-                }
-            }
-
-            if (mounted) {
-                $("ws_files").classList.add("hidden");
-                $("ws_mounted").classList.remove("hidden");
-                $("ws_mounted").style.display = "flex";
-                if ($("ws_drive").value) {
-                    $("ws_mounted_drive").textContent = $("ws_drive").value;
-                }
-            } else {
-                $("ws_files").classList.remove("hidden");
-                $("ws_mounted").classList.add("hidden");
-                $("ws_mounted").style.display = "none";
-                await loadFiles();
-            }
-        } else {
-            $("statusline").textContent = "Locked";
-            $("statusline").style.color = "var(--text-secondary)";
-            showStep("step-action-select");
-        }
-    } catch (e) {
-        console.error("Failed to check status", e);
-    }
-}
-
-document.addEventListener("DOMContentLoaded", async () => {
-    renderRecentVaults();
-    
-    // Check license status first
-    const st = await refreshLicense();
-    
-    if (st && st.state === "licensed") {
-        // Already licensed — skip license screen entirely
-        await checkAppState();
-    } else if (st && st.state === "trial") {
-        // In trial — show license screen so user is aware, but let them continue
-        showStep("step-license");
-        // Check if vault was open before, but don't navigate away from license screen
-    } else {
-        // Expired or unknown — must see the license screen
-        showStep("step-license");
-    }
+$("v-lock").addEventListener("click", async () => {
+  await invoke("lock_vault");
+  toast("Vault locked", "ok");
+  showScreen("screen-home");
+});
+$("v-panic").addEventListener("click", async () => {
+  const ok = await confirmDialog("Burn the header?", "The header will be overwritten with random data and keys wiped from memory. Without the header the vault cannot be opened. This is irreversible.", "Burn header", true);
+  if (!ok) return;
+  await invoke("panic_burn");
+  toast("Header destroyed", "err");
+  showScreen("screen-home");
 });
 
+// ── Settings ──
+$("v-settings").addEventListener("click", () => {
+  $("s-old").value = ""; $("s-new").value = ""; $("s-size").value = "";
+  $("settings").classList.remove("hidden");
+});
+$("s-close").addEventListener("click", () => $("settings").classList.add("hidden"));
+$("s-save").addEventListener("click", async () => {
+  const oldPw = $("s-old").value, newPw = $("s-new").value, size = parseInt($("s-size").value, 10) || 0;
+  if (!newPw && !size) return toast("Nothing to change", "err");
+  if (newPw && !oldPw) return toast("Enter the current password", "err");
+  try {
+    loading(true, "Applying…");
+    await invoke("settings_change", { vaultPath: state.vaultPath, headerPath: state.headerPath, oldPw, newPw, newSizeMb: size });
+    loading(false);
+    $("settings").classList.add("hidden");
+    toast("Settings updated", "ok");
+  } catch (err) { loading(false); toast(String(err), "err"); }
+});
+
+// ── Mounted screen ──
+function showMounted(drive) {
+  const d = drive || state.mountDrive || "the drive";
+  $("m-title").textContent = "Mounted at " + d;
+  showScreen("screen-mounted");
+}
+$("m-explorer").addEventListener("click", () => invoke("open_explorer", { drive: state.mountDrive || "Z:" }).catch((e) => toast(String(e), "err")));
+$("m-unmount").addEventListener("click", async () => {
+  try { loading(true, "Unmounting…"); await invoke("unmount_drive"); loading(false); setMount("", ""); toast("Unmounted", "ok"); showScreen("screen-home"); }
+  catch (err) { loading(false); toast(String(err), "err"); }
+});
+$("m-panic").addEventListener("click", async () => {
+  const ok = await confirmDialog("Burn the header?", "The drive will be unmounted and the header overwritten with random data. Without the header the vault cannot be opened. This is irreversible.", "Burn header", true);
+  if (!ok) return;
+  try { await invoke("panic_burn_mounted", { headerPath: state.mountHeader }); setMount("", ""); toast("Header destroyed, drive unmounted", "err"); showScreen("screen-home"); }
+  catch (err) { toast(String(err), "err"); }
+});
+
+// ── Boot / router ──
+async function checkState() {
+  try {
+    const st = await invoke("status");
+    if (st.open) return showVault();
+  } catch {}
+  try {
+    if (await invoke("is_mounted")) return showMounted(state.mountDrive);
+  } catch {}
+  showScreen("screen-home");
+}
+async function boot() {
+  loadRecents();
+  const lic = await refreshLicense();
+  try { if ((await invoke("status")).open) return showVault(); } catch {}
+  try { if (await invoke("is_mounted")) return showMounted(state.mountDrive); } catch {}
+  if (lic && lic.state === "licensed") showScreen("screen-home");
+  else showScreen("screen-license");
+}
+document.addEventListener("DOMContentLoaded", boot);
+if (document.readyState !== "loading") boot();
