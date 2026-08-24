@@ -448,19 +448,23 @@ fn drive_letter(drive: &str) -> String {
 }
 
 /// Убедиться, что `wnbd-client` доступен в PATH.
+///
+/// `-v` / `--version` возвращает exit code 1 без elevation (нет WNBD-адаптера),
+/// поэтому проверяем только факт успешного запуска, а не exit code.
 fn check_wnbd_client() -> Result<(), String> {
-    let status = std::process::Command::new("wnbd-client")
-        .arg("--version")
+    match std::process::Command::new("wnbd-client")
+        .arg("-v")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status();
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        _ => Err(
+        .spawn()
+    {
+        Ok(mut child) => { let _ = child.wait(); Ok(()) }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(
             "wnbd-client not found in PATH — install WNBD driver from \
              github.com/cloudbase/wnbd and ensure wnbd-client.exe is in PATH"
                 .to_string(),
         ),
+        Err(e) => Err(format!("wnbd-client check failed: {e}")),
     }
 }
 
@@ -579,9 +583,9 @@ fn nbd_mount(op: &ElevatedOp) -> Result<(), String> {
         return Err(e);
     }
 
-    // 3. wnbd-client map <disk_id> 127.0.0.1 <port>
+    // 3. wnbd-client map <disk_id> 127.0.0.1 --port <port>   (синтаксис v0.7.0)
     let map_status = std::process::Command::new("wnbd-client")
-        .args(["map", &disk_id, "127.0.0.1", &port.to_string()])
+        .args(["map", &disk_id, "127.0.0.1", "--port", &port.to_string()])
         .status()
         .map_err(|e| format!("wnbd-client map: {e}"))?;
     if !map_status.success() {
@@ -687,44 +691,45 @@ fn assign_drive_letter(disk_id: &str, letter: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Разобрать вывод `wnbd-client list` и найти номер диска для данного disk_id.
+/// Разобрать вывод `wnbd-client list` и найти номер диска для данного disk_id (InstanceName).
 ///
-/// Wnbd-client list выводит строку вида:
-///   Name       Pid   ...   DiskNumber   ...
-///   pv-Z       1234  ...   2            ...
+/// Реальный формат v0.7.0:
+///   Pid         DiskNumber  Nbd    Owner            InstanceName
+///   1234        2           true   system           pv-Z
+///
+/// InstanceName — последняя колонка, DiskNumber — вторая.
 fn find_wnbd_disk_number(list_output: &str, disk_id: &str) -> Result<u32, String> {
-    // Найти строку заголовка и столбцы DiskNumber и Name.
     let mut lines = list_output.lines();
 
-    // Первая строка — заголовки.
+    // Первая строка — заголовки; находим колонки по char-offset.
     let header_line = lines.next().unwrap_or("");
-    let name_col = header_line.find("Name").unwrap_or(0);
-    let disk_col = header_line.find("DiskNumber")
-        .or_else(|| header_line.find("Disk"))
-        .unwrap_or(usize::MAX);
+    // InstanceName — последняя колонка.
+    let instance_col = match header_line.find("InstanceName") {
+        Some(c) => c,
+        None => return Err("wnbd-client list: no InstanceName column".into()),
+    };
+    // DiskNumber — вторая колонка.
+    let disk_col = match header_line.find("DiskNumber") {
+        Some(c) => c,
+        None => return Err("wnbd-client list: no DiskNumber column".into()),
+    };
 
     for line in lines {
-        if line.len() <= name_col {
+        if line.len() <= instance_col {
             continue;
         }
-        // Имя диска — слово начиная с name_col.
-        let row_name: &str = line[name_col..].split_whitespace().next().unwrap_or("");
+        // InstanceName — слово начиная с instance_col (последнее поле в строке).
+        let row_name = line[instance_col..].split_whitespace().next().unwrap_or("").trim();
         if row_name != disk_id {
             continue;
         }
-        // Номер диска — слово начиная с disk_col.
+        // DiskNumber — слово начиная с disk_col.
         if disk_col < line.len() {
             let num_str = line[disk_col..].split_whitespace().next().unwrap_or("");
             if let Ok(n) = num_str.parse::<u32>() {
                 return Ok(n);
             }
         }
-        // Fallback: взять любое число в строке.
-        for token in line.split_whitespace() {
-            if let Ok(n) = token.parse::<u32>() {
-                return Ok(n);
-            }
-        }
     }
-    Err(format!("disk_id '{disk_id}' not found in wnbd-client list output"))
+    Err(format!("disk_id '{disk_id}' not found in wnbd-client list output;\nlist output:\n{list_output}"))
 }
