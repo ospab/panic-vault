@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
-members = ["crates/pv-core", "crates/pv-app", "crates/pv-mount", "crates/pv-license"]
-default-members = ["crates/pv-core", "crates/pv-app", "crates/pv-license"]
+members = ["crates/pv-core", "crates/pv-app", "crates/pv-mount", "crates/pv-license", "crates/pv-nbd"]
+default-members = ["crates/pv-core", "crates/pv-app", "crates/pv-license", "crates/pv-nbd"]
 
 [workspace.package]
 edition = "2021"

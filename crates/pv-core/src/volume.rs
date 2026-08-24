@@ -122,6 +122,53 @@ impl<B: BlockBackend> EncryptedVolume<B> {
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
     }
+
+    /// Полный размер тома в байтах (для блочного/NBD-доступа).
+    pub fn total_bytes(&self) -> u64 {
+        self.sector_count() * self.sector_size() as u64
+    }
+
+    /// Прочитать произвольный байтовый диапазон `[offset, offset+buf.len())`.
+    ///
+    /// Блочный слой (NBD/WNBD → NTFS) обращается к тому произвольными диапазонами; здесь мы
+    /// раскладываем их на XTS-секторы. Чтение — по секторам, вырезаем нужные подотрезки.
+    pub fn read_bytes(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let ss = self.sector_size() as u64;
+        let mut sector = vec![0u8; ss as usize];
+        let (mut pos, mut done) = (offset, 0usize);
+        while done < buf.len() {
+            let idx = pos / ss;
+            let within = (pos % ss) as usize;
+            self.read_plain_sector(idx, &mut sector)?;
+            let n = core::cmp::min(buf.len() - done, ss as usize - within);
+            buf[done..done + n].copy_from_slice(&sector[within..within + n]);
+            done += n;
+            pos += n as u64;
+        }
+        Ok(())
+    }
+
+    /// Записать произвольный байтовый диапазон. Частичные секторы — read-modify-write.
+    pub fn write_bytes(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+        let ss = self.sector_size() as u64;
+        let mut sector = vec![0u8; ss as usize];
+        let (mut pos, mut done) = (offset, 0usize);
+        while done < data.len() {
+            let idx = pos / ss;
+            let within = (pos % ss) as usize;
+            let n = core::cmp::min(data.len() - done, ss as usize - within);
+            if within == 0 && n == ss as usize {
+                sector.copy_from_slice(&data[done..done + n]); // целый сектор — пишем напрямую
+            } else {
+                self.read_plain_sector(idx, &mut sector)?; // частичный — RMW
+                sector[within..within + n].copy_from_slice(&data[done..done + n]);
+            }
+            self.write_plain_sector(idx, &sector)?;
+            done += n;
+            pos += n as u64;
+        }
+        Ok(())
+    }
     pub fn into_backend(self) -> B {
         self.backend
     }
@@ -143,6 +190,27 @@ mod tests {
 
     fn pattern(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i * 13 + 1) as u8).collect()
+    }
+
+    #[test]
+    fn byte_range_roundtrip_unaligned() {
+        let mut vol = EncryptedVolume::new(InMemoryBackend::new(SS, 32), &key(7)).unwrap();
+        assert_eq!(vol.total_bytes(), (SS * 32) as u64);
+
+        // Неровный диапазон, пересекающий границы секторов.
+        let data = pattern(1500);
+        vol.write_bytes(300, &data).unwrap();
+        let mut out = vec![0u8; 1500];
+        vol.read_bytes(300, &mut out).unwrap();
+        assert_eq!(out, data);
+
+        // Частичная перезапись внутри (RMW) не портит соседние байты.
+        vol.write_bytes(800, &[0xAB; 40]).unwrap();
+        let mut out2 = vec![0u8; 1500];
+        vol.read_bytes(300, &mut out2).unwrap();
+        assert_eq!(&out2[..500], &data[..500]);
+        assert_eq!(&out2[500..540], &[0xAB; 40][..]); // 800 - 300 = 500
+        assert_eq!(&out2[540..], &data[540..]);
     }
 
     #[test]

@@ -1,0 +1,9 @@
+[package]
+name = "pv-nbd"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+description = "Panic Vault — pure-Rust NBD server exposing an encrypted volume as a block device"
+
+[dependencies]
+pv-core = { path = "../pv-core" }
