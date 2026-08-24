@@ -3139,8 +3139,16 @@ dependencies = [
  "serde",
  "serde_json",
  "windows",
+ "windows-sys 0.52.0",
  "winfsp",
  "winfsp-sys",
+]
+
+[[package]]
+name = "pv-nbd"
+version = "0.0.0"
+dependencies = [
+ "pv-core",
 ]
 
 [[package]]
