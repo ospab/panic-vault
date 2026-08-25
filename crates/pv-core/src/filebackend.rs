@@ -47,6 +47,27 @@ impl FileBackend {
         Ok(Self { file, sector_size, sector_count: len / sector_size as u64 })
     }
 
+    /// Открыть контейнер с WRITE_THROUGH — каждая запись сразу идёт на носитель.
+    /// Для монтирования через NBD/WNBD: долговечность (журнал NTFS переживает крах/панику) и
+    /// снятие риска дедлока из-за двойного кэша Windows (наш кэш + кэш WNBD-диска).
+    pub fn open_synced(path: impl AsRef<Path>, sector_size: usize) -> Result<Self> {
+        check_sector_size(sector_size)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_WRITE_THROUGH: u32 = 0x8000_0000;
+            opts.custom_flags(FILE_FLAG_WRITE_THROUGH);
+        }
+        let file = opts.open(path)?;
+        let len = file.metadata()?.len();
+        if len % sector_size as u64 != 0 {
+            return Err(Error::Invalid("container size is not a multiple of sector size"));
+        }
+        Ok(Self { file, sector_size, sector_count: len / sector_size as u64 })
+    }
+
     /// Увеличить контейнер до `new_sector_count` секторов (только рост, не усечение).
     pub fn grow_to(&mut self, new_sector_count: u64) -> Result<()> {
         if new_sector_count < self.sector_count {
@@ -88,6 +109,9 @@ impl BlockBackend for FileBackend {
         }
         let off = self.offset(index)?;
         write_all_at(&self.file, buf, off)
+    }
+    fn flush(&mut self) -> Result<()> {
+        self.file.sync_all().map_err(Error::Io)
     }
 }
 

@@ -16,6 +16,11 @@ pub trait BlockBackend {
     fn read_sector(&self, index: u64, buf: &mut [u8]) -> Result<()>;
     /// Записать сектор `index` из `buf` (длина `buf` == размеру сектора).
     fn write_sector(&mut self, index: u64, buf: &[u8]) -> Result<()>;
+    /// Сбросить незаписанные данные на носитель. Вызывается по NBD FLUSH/FUA, чтобы журнал
+    /// вышестоящей ФС (NTFS) был долговечен и переживал крах/панику. По умолчанию — no-op.
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// In-memory backend для тестов и разработки (не персистентный).
@@ -121,6 +126,10 @@ impl<B: BlockBackend> EncryptedVolume<B> {
     }
     pub fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
+    }
+    /// Сбросить backend на носитель (долговечность записей).
+    pub fn flush(&mut self) -> Result<()> {
+        self.backend.flush()
     }
 
     /// Полный размер тома в байтах (для блочного/NBD-доступа).

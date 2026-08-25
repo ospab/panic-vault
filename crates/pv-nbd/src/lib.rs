@@ -164,7 +164,7 @@ fn transmission<B: BlockBackend>(
         if u32::from_be_bytes(m) != REQUEST_MAGIC {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "bad request magic"));
         }
-        let _flags = rd_u16(s)?;
+        let flags = rd_u16(s)?;
         let cmd = rd_u16(s)?;
         let handle = rd_u64(s)?;
         let offset = rd_u64(s)?;
@@ -188,12 +188,22 @@ fn transmission<B: BlockBackend>(
             CMD_WRITE => {
                 let mut buf = vec![0u8; length];
                 s.read_exact(&mut buf)?;
-                let err = if vol.write_bytes(offset, &buf).is_ok() { 0 } else { EIO };
+                let mut ok = vol.write_bytes(offset, &buf).is_ok();
+                // FUA (бит 0 флагов): гарантировать долговечность именно этой записи.
+                if ok && flags & 1 != 0 {
+                    ok = vol.flush().is_ok();
+                }
+                simple_reply(s, if ok { 0 } else { EIO }, handle)?;
+                s.flush()?;
+            }
+            CMD_FLUSH => {
+                // Реальный сброс backend'а на носитель — журнал NTFS должен быть долговечен,
+                // иначе крах/паника посреди записи повредит ФС тома.
+                let err = if vol.flush().is_ok() { 0 } else { EIO };
                 simple_reply(s, err, handle)?;
                 s.flush()?;
             }
-            CMD_FLUSH | CMD_TRIM => {
-                // Записи уже долговечны (WRITE_THROUGH у backend'а); TRIM игнорируем.
+            CMD_TRIM => {
                 simple_reply(s, 0, handle)?;
                 s.flush()?;
             }

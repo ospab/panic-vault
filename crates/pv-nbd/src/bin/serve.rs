@@ -68,7 +68,9 @@ fn serve_with_file_backend(
     port: u16,
     ready_file: Option<String>,
 ) -> Result<(), String> {
-    let backend = FileBackend::open(vault_path, SECTOR_SIZE)
+    // WRITE_THROUGH: под NBD/WNBD долговечность критична (журнал NTFS) и убирает риск
+    // дедлока из-за двойного кэша Windows.
+    let backend = FileBackend::open_synced(vault_path, SECTOR_SIZE)
         .map_err(|e| format!("open vault: {e}"))?;
     let volume = open_volume(header_bytes, password.as_bytes(), None, backend)
         .map_err(|_| "wrong password or corrupt header".to_string())?;

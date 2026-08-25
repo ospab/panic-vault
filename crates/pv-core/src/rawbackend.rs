@@ -129,6 +129,9 @@ impl BlockBackend for RawBackend {
             .ok_or(Error::Invalid("sector offset overflow"))?;
         write_all_at(&self.file, buf, offset)
     }
+    fn flush(&mut self) -> Result<()> {
+        self.file.sync_all().map_err(Error::Io)
+    }
 }
 
 // --- Windows-specific helpers ---
