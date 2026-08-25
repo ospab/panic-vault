@@ -101,8 +101,6 @@ fn create(
     // `fast` — слабый KDF ТОЛЬКО для тестов/отладки (быстрое открытие в debug-сборке).
     let kdf = if fast { KdfParams::fast_for_tests() } else { KdfParams::strong() };
 
-    // RAW-устройство: инициализируем флешку (Clear-Disk + dismount) и пишем на неё. size_mb
-    // игнорируется — ёмкость задаёт само устройство. Требует прав администратора.
     if vault_path.starts_with("\\\\.\\PhysicalDrive") {
         #[cfg(windows)]
         {
@@ -110,7 +108,8 @@ fn create(
                 .map_err(|e| format!("init device: {e}"))?;
             let (header_bytes, mut volume) =
                 create_volume(&creds, kdf, backend).map_err(|e| e.to_string())?;
-            VaultStore::empty().save(&mut volume).map_err(|e| e.to_string())?;
+            // Пишем нули в первый сектор (MBR), чтобы needs_format и Windows видели пустой диск.
+            volume.write_bytes(0, &vec![0u8; SECTOR_SIZE]).map_err(|e| e.to_string())?;
             std::fs::write(header_path, &header_bytes).map_err(|e| e.to_string())?;
             println!("CREATED raw vault on {vault_path} (+ header {header_path})");
             return Ok(());
@@ -129,7 +128,7 @@ fn create(
         FileBackend::create(vault_path, SECTOR_SIZE, sector_count).map_err(|e| e.to_string())?;
     let (header_bytes, mut volume) =
         create_volume(&creds, kdf, backend).map_err(|e| e.to_string())?;
-    VaultStore::empty().save(&mut volume).map_err(|e| e.to_string())?;
+    volume.write_bytes(0, &vec![0u8; SECTOR_SIZE]).map_err(|e| e.to_string())?;
     std::fs::write(header_path, &header_bytes).map_err(|e| e.to_string())?;
 
     println!("CREATED {vault_path} (+ header {header_path}), {size_mb} MB");
@@ -163,7 +162,7 @@ fn run_elevated(args_path: &str) -> Result<(), String> {
                 let creds = [Credential::password_only(op.password.clone().into_bytes())];
                 let (header_bytes, mut volume) =
                     create_volume(&creds, KdfParams::strong(), backend).map_err(|e| e.to_string())?;
-                VaultStore::empty().save(&mut volume).map_err(|e| e.to_string())?;
+                volume.write_bytes(0, &vec![0u8; SECTOR_SIZE]).map_err(|e| e.to_string())?;
                 std::fs::write(&op.header, &header_bytes).map_err(|e| e.to_string())?;
                 Ok(())
             })();
@@ -189,7 +188,7 @@ fn run_elevated(args_path: &str) -> Result<(), String> {
             let r = (|| -> Result<(), String> {
                 let pid = read_pidfile(&op.drive)?;
                 // Оба процесса elevated → можем завершить mount-процесс; WinFsp размонтирует.
-                let _ = std::process::Command::new("taskkill")
+                let _ = hidden_cmd("taskkill")
                     .args(["/PID", &pid.to_string(), "/F"])
                     .status();
                 let _ = std::fs::remove_file(pidfile_path(&op.drive));
@@ -447,12 +446,25 @@ fn drive_letter(drive: &str) -> String {
     drive.chars().take_while(|c| c.is_ascii_alphabetic()).collect::<String>().to_uppercase()
 }
 
+/// Как `Command::new`, но всегда без всплывающего окна консоли (CREATE_NO_WINDOW).
+/// Все дочерние процессы хелпера (wnbd-client, diskpart, format, taskkill) — консольные,
+/// и без этого флага при запуске из задачи мелькали бы чёрные окна.
+fn hidden_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command {
+    let mut c = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    c
+}
+
 /// Убедиться, что `wnbd-client` доступен в PATH.
 ///
 /// `-v` / `--version` возвращает exit code 1 без elevation (нет WNBD-адаптера),
 /// поэтому проверяем только факт успешного запуска, а не exit code.
 fn check_wnbd_client() -> Result<(), String> {
-    match std::process::Command::new("wnbd-client")
+    match hidden_cmd("wnbd-client")
         .arg("-v")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -500,8 +512,8 @@ fn wait_ready(path: &std::path::Path, timeout_secs: u64) -> Result<(), String> {
 ///
 /// Если первые 512 байт плейнтекста — сплошные нули, это новый том без NTFS.
 /// После форматирования Windows пишет туда NTFS VBR, поэтому повторный check даёт false.
-fn needs_format(vault_path: &str, header_path: &str, password: &str) -> bool {
-    let Ok(header_bytes) = std::fs::read(header_path) else { return false };
+fn needs_format(vault_path: &str, header_path: &str, password: &str) -> Result<bool, String> {
+    let Ok(header_bytes) = std::fs::read(header_path) else { return Ok(false) };
     if vault_path.starts_with("\\\\.\\PhysicalDrive") {
         needs_format_raw(vault_path, &header_bytes, password)
     } else {
@@ -509,54 +521,75 @@ fn needs_format(vault_path: &str, header_path: &str, password: &str) -> bool {
     }
 }
 
-fn needs_format_file(vault_path: &str, header_bytes: &[u8], password: &str) -> bool {
-    let Ok(backend) = pv_core::FileBackend::open(vault_path, SECTOR_SIZE) else { return false };
+fn needs_format_file(vault_path: &str, header_bytes: &[u8], password: &str) -> Result<bool, String> {
+    let Ok(backend) = pv_core::FileBackend::open(vault_path, SECTOR_SIZE) else { return Ok(false) };
     let Ok(vol) = pv_core::open_volume(header_bytes, password.as_bytes(), None, backend) else {
-        return false;
+        return Ok(false);
     };
     let mut first = vec![0u8; 512];
-    vol.read_bytes(0, &mut first).map(|_| first.iter().all(|&b| b == 0)).unwrap_or(false)
+    if vol.read_bytes(0, &mut first).is_err() { return Ok(false); }
+    if &first[8..16] == b"PVSTORE1" || &first[8..16] == b"PVSTORE2" {
+        return Err("This is a legacy VaultStore container. It cannot be mounted as a Windows drive. Please open it via 'Open in app' instead.".to_string());
+    }
+    Ok(first.iter().all(|&b| b == 0))
 }
 
 #[cfg(windows)]
-fn needs_format_raw(vault_path: &str, header_bytes: &[u8], password: &str) -> bool {
+fn needs_format_raw(vault_path: &str, header_bytes: &[u8], password: &str) -> Result<bool, String> {
     let Ok(backend) = pv_core::RawBackend::open_readonly(vault_path, SECTOR_SIZE) else {
-        return false;
+        return Ok(false);
     };
     let Ok(vol) = pv_core::open_volume(header_bytes, password.as_bytes(), None, backend) else {
-        return false;
+        return Ok(false);
     };
     let mut first = vec![0u8; 512];
-    vol.read_bytes(0, &mut first).map(|_| first.iter().all(|&b| b == 0)).unwrap_or(false)
+    if vol.read_bytes(0, &mut first).is_err() { return Ok(false); }
+    if &first[8..16] == b"PVSTORE1" || &first[8..16] == b"PVSTORE2" {
+        return Err("This is a legacy VaultStore container. It cannot be mounted as a Windows drive. Please open it via 'Open in app' instead.".to_string());
+    }
+    Ok(first.iter().all(|&b| b == 0))
 }
 
 #[cfg(not(windows))]
-fn needs_format_raw(_vault_path: &str, _header_bytes: &[u8], _password: &str) -> bool {
-    false
+fn needs_format_raw(_vault_path: &str, _header_bytes: &[u8], _password: &str) -> Result<bool, String> {
+    Ok(false)
 }
 
-/// WNBD монтирование:
-///   1. Запустить pv-nbd-serve на loopback-порту.
-///   2. Дождаться ready-сигнала.
-///   3. `wnbd-client map <disk_id> 127.0.0.1 <port>` — Windows видит диск.
-///   4. Назначить букву через diskpart (assign letter=Z).
-///   5. Если том новый → `format /fs:ntfs /q /v:PanicVault <drive>`.
-///   6. Записать PID-файл для умонтирования.
+/// WNBD монтирование.
+///
+/// `wnbd-client map` — это DAEMON-процесс: он подключается к нашему NBD-серверу,
+/// регистрирует диск в Windows и обслуживает I/O вечно. Поэтому запускаем его через
+/// `.spawn()` (фоновый), а не `.status()` (блокирует навсегда).
+///
+/// Алгоритм:
+///   1. needs_format — проверяем ДО запуска serve (чтобы не делить файл).
+///   2. Запустить pv-nbd-serve (фон, пишет ready-файл после bind).
+///   3. Ждать ready.
+///   4. Запустить wnbd-client map (фон — daemon).
+///   5. Ждать появления диска в wnbd-client list.
+///   6. diskpart: новый том → MBR+раздел+буква; старый → только буква.
+///   7. format /fs:ntfs (только для нового тома).
 fn nbd_mount(op: &ElevatedOp) -> Result<(), String> {
     check_wnbd_client()?;
 
     let port = free_loopback_port()?;
     let ready_path = nbd_ready_path(port);
     let letter = drive_letter(&op.drive);
-    // disk_id — уникальный строковый идентификатор WNBD (должен быть ≤64 символов, ASCII).
     let disk_id = format!("pv-{letter}");
 
-    // 1. Запустить pv-nbd-serve.
+    // 1. Проверяем нужен ли формат ДО запуска pv-nbd-serve.
+    let is_new = needs_format(&op.device, &op.header, &op.password)?;
+    eprintln!("nbd-mount: is_new={is_new}, port={port}, disk_id={disk_id}");
+
+    // 2. Запустить pv-nbd-serve в фоне.
     let serve_exe = nbd_serve_exe();
     if !serve_exe.exists() {
         return Err(format!("pv-nbd-serve.exe not found at {}", serve_exe.display()));
     }
-    let child = std::process::Command::new(&serve_exe)
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let serve_child = hidden_cmd(&serve_exe)
         .args([
             &op.device,
             &op.header,
@@ -564,61 +597,68 @@ fn nbd_mount(op: &ElevatedOp) -> Result<(), String> {
             &port.to_string(),
             &ready_path.to_string_lossy().to_string(),
         ])
+        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("spawn pv-nbd-serve: {e}"))?;
-    let serve_pid = child.id();
+    let serve_pid = serve_child.id();
+    drop(serve_child);
 
-    // Записываем PID сразу — даже если следующий шаг упадёт, можно будет убить процесс.
-    let _ = std::fs::write(
-        nbd_pidfile_path(&op.drive),
-        format!("{serve_pid}\n{disk_id}"),
-    );
+    // PID сразу: при ошибке можно убить.
+    let _ = std::fs::write(nbd_pidfile_path(&op.drive), format!("{serve_pid}\n\n{disk_id}"));
 
-    // 2. Ждём ready (Argon2id может занять 2–3 с; даём 30 с).
+    // 3. Ждём ready (Argon2id ~2–3 с; даём 30 с).
     if let Err(e) = wait_ready(&ready_path, 30) {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &serve_pid.to_string(), "/F"])
-            .status();
+        kill_pid(serve_pid);
         let _ = std::fs::remove_file(nbd_pidfile_path(&op.drive));
         return Err(e);
     }
 
-    // 3. wnbd-client map <disk_id> 127.0.0.1 --port <port>   (синтаксис v0.7.0)
-    let map_status = std::process::Command::new("wnbd-client")
+    // 4. wnbd-client map — DAEMON, не возвращается. Запускаем в фоне.
+    let map_child = hidden_cmd("wnbd-client")
         .args(["map", &disk_id, "127.0.0.1", "--port", &port.to_string()])
-        .status()
-        .map_err(|e| format!("wnbd-client map: {e}"))?;
-    if !map_status.success() {
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &serve_pid.to_string(), "/F"])
-            .status();
-        let _ = std::fs::remove_file(nbd_pidfile_path(&op.drive));
-        return Err(format!("wnbd-client map failed: {}", map_status));
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| {
+            kill_pid(serve_pid);
+            let _ = std::fs::remove_file(nbd_pidfile_path(&op.drive));
+            format!("spawn wnbd-client map: {e}")
+        })?;
+    let map_pid = map_child.id();
+    drop(map_child);
+
+    // Обновляем pidfile: оба PID + disk_id.
+    let _ = std::fs::write(
+        nbd_pidfile_path(&op.drive),
+        format!("{serve_pid}\n{map_pid}\n{disk_id}"),
+    );
+
+    // 5. Ждём появления диска в wnbd-client list (обычно < 2 с).
+    let disk_number = match wait_disk_mapped(&disk_id, 20) {
+        Ok(n) => n,
+        Err(e) => {
+            kill_pid(map_pid);
+            kill_pid(serve_pid);
+            let _ = std::fs::remove_file(nbd_pidfile_path(&op.drive));
+            return Err(e);
+        }
+    };
+    eprintln!("nbd-mount: {disk_id} → PhysicalDrive{disk_number}");
+
+    // 6. diskpart.
+    if let Err(e) = assign_drive_letter_for_disk(disk_number, &letter, is_new) {
+        eprintln!("nbd-mount: WARNING — diskpart: {e}");
     }
 
-    // 4. Небольшая пауза — Windows должна зарегистрировать устройство в диспетчере дисков.
-    std::thread::sleep(std::time::Duration::from_secs(3));
-
-    // 5. Назначить букву через diskpart.
-    assign_drive_letter(&disk_id, &letter)?;
-
-    // 6. Форматировать NTFS, если том новый (первые 512 байт плейнтекста = нули).
-    let is_new = needs_format(&op.device, &op.header, &op.password);
+    // 7. format (только новый том).
     if is_new {
-        eprintln!("nbd-mount: new volume detected, formatting NTFS...");
-        let fmt_status = std::process::Command::new("format")
-            .args([
-                &format!("{letter}:"),
-                "/fs:ntfs",
-                "/q",
-                "/v:PanicVault",
-                "/y", // не спрашивать подтверждения
-            ])
+        eprintln!("nbd-mount: formatting NTFS...");
+        match hidden_cmd("format.com")
+            .args([&format!("{letter}:"), "/fs:ntfs", "/q", "/v:PanicVault", "/y"])
             .status()
-            .map_err(|e| format!("format: {e}"))?;
-        if !fmt_status.success() {
-            // Форматирование не критично для первого запуска — Windows сама предложит.
-            eprintln!("nbd-mount: WARNING — format returned {}", fmt_status);
+        {
+            Ok(s) if s.success() => eprintln!("nbd-mount: NTFS OK"),
+            Ok(s) => eprintln!("nbd-mount: WARNING format returned {s}"),
+            Err(e) => eprintln!("nbd-mount: WARNING format error {e}"),
         }
     }
 
@@ -627,109 +667,129 @@ fn nbd_mount(op: &ElevatedOp) -> Result<(), String> {
     Ok(())
 }
 
-/// Размонтировать WNBD-диск и убить pv-nbd-serve.
+/// Размонтировать WNBD-диск: unmap + убить оба фоновых процесса.
 fn nbd_umount(drive: &str) -> Result<(), String> {
     let pid_path = nbd_pidfile_path(drive);
     let content = std::fs::read_to_string(&pid_path)
         .map_err(|e| format!("read nbd pidfile: {e}"))?;
     let mut lines = content.lines();
-    let pid: u32 = lines
+    let serve_pid: u32 = lines
         .next()
         .and_then(|s| s.trim().parse().ok())
-        .ok_or("bad nbd pidfile (pid)")?;
+        .ok_or("bad nbd pidfile (serve_pid)")?;
+    let map_pid: Option<u32> = lines.next().and_then(|s| s.trim().parse().ok());
     let disk_id = lines.next().unwrap_or("").trim().to_string();
 
-    // 1. wnbd-client unmap <disk_id>
+    // 1. wnbd-client unmap (graceful: посылает DISC нашему серверу).
     if !disk_id.is_empty() {
-        let _ = std::process::Command::new("wnbd-client")
+        let _ = hidden_cmd("wnbd-client")
             .args(["unmap", &disk_id])
             .status();
     }
 
-    // 2. Убить pv-nbd-serve.
-    let _ = std::process::Command::new("taskkill")
-        .args(["/PID", &pid.to_string(), "/F"])
-        .status();
+    // 2. Убить wnbd-client map (на случай зависания).
+    if let Some(pid) = map_pid {
+        kill_pid(pid);
+    }
+
+    // 3. Убить pv-nbd-serve (обычно уже завершился после DISC).
+    kill_pid(serve_pid);
 
     let _ = std::fs::remove_file(&pid_path);
     eprintln!("nbd-umount: UNMOUNTED {drive}");
     Ok(())
 }
 
+/// Дождаться появления диска в `wnbd-client list` (polling каждые 500 мс).
+/// Возвращает DiskNumber когда диск зарегистрирован.
+fn wait_disk_mapped(disk_id: &str, timeout_secs: u64) -> Result<u32, String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+    loop {
+        let out = hidden_cmd("wnbd-client")
+            .args(["list"])
+            .output()
+            .map_err(|e| format!("wnbd-client list: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        if let Ok(n) = find_wnbd_disk_number(&text, disk_id) {
+            return Ok(n);
+        }
+        if std::time::Instant::now() > deadline {
+            return Err(format!(
+                "disk '{disk_id}' did not appear in wnbd-client list within {timeout_secs}s\n\
+                 last list output:\n{text}"
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+}
+
 /// Назначить букву диска через diskpart.
 ///
-/// Ищем диск по имени WNBD virtual disk (WNBD создаёт диск с серийником из disk_id).
-/// Стратегия: выбираем последний добавленный диск без буквы и назначаем ему письмо.
-fn assign_drive_letter(disk_id: &str, letter: &str) -> Result<(), String> {
-    // Ищем физический номер диска, созданного WNBD с этим disk_id.
-    // wnbd-client list выдаёт таблицу; парсим нужную строку.
-    let list_out = std::process::Command::new("wnbd-client")
-        .args(["list"])
-        .output()
-        .map_err(|e| format!("wnbd-client list: {e}"))?;
-    let list_str = String::from_utf8_lossy(&list_out.stdout);
-
-    // Формат строки: "pv-Z    ...   disk_number=X ..."
-    // Ищем disk_number рядом с нашим disk_id.
-    let disk_number = find_wnbd_disk_number(&list_str, disk_id)?;
-
-    // diskpart-скрипт: выбрать диск → выбрать том 0 → assign letter=X.
-    let script = format!(
-        "select disk {disk_number}\r\nselect partition 1\r\nassign letter={letter}\r\n"
-    );
+/// `is_new=true`: диск без раздела → создать MBR + primary partition + буква.
+/// `is_new=false`: диск с NTFS-разделом → просто assign letter.
+fn assign_drive_letter_for_disk(disk_number: u32, letter: &str, is_new: bool) -> Result<(), String> {
+    let script = if is_new {
+        format!(
+            "select disk {disk_number}\r\n\
+             clean\r\n\
+             convert mbr\r\n\
+             create partition primary\r\n\
+             assign letter={letter}\r\n"
+        )
+    } else {
+        format!(
+            "select disk {disk_number}\r\n\
+             select partition 1\r\n\
+             assign letter={letter}\r\n"
+        )
+    };
     let script_path = state_dir().join(format!("diskpart-{letter}.txt"));
     std::fs::write(&script_path, script.as_bytes())
         .map_err(|e| format!("write diskpart script: {e}"))?;
-    let dp_status = std::process::Command::new("diskpart")
+    let status = hidden_cmd("diskpart")
         .args(["/s", &script_path.to_string_lossy()])
         .status()
         .map_err(|e| format!("diskpart: {e}"))?;
     let _ = std::fs::remove_file(&script_path);
-    if !dp_status.success() {
-        return Err(format!("diskpart assign letter={letter} failed: {dp_status}"));
+    if !status.success() {
+        return Err(format!("diskpart failed: {status}"));
     }
     Ok(())
 }
 
-/// Разобрать вывод `wnbd-client list` и найти номер диска для данного disk_id (InstanceName).
+/// Убить процесс по PID через taskkill /F.
+fn kill_pid(pid: u32) {
+    let _ = hidden_cmd("taskkill")
+        .args(["/PID", &pid.to_string(), "/F"])
+        .status();
+}
+
+/// Разобрать вывод `wnbd-client list` и найти DiskNumber для данного InstanceName.
 ///
 /// Реальный формат v0.7.0:
 ///   Pid         DiskNumber  Nbd    Owner            InstanceName
 ///   1234        2           true   system           pv-Z
-///
-/// InstanceName — последняя колонка, DiskNumber — вторая.
 fn find_wnbd_disk_number(list_output: &str, disk_id: &str) -> Result<u32, String> {
     let mut lines = list_output.lines();
-
-    // Первая строка — заголовки; находим колонки по char-offset.
     let header_line = lines.next().unwrap_or("");
-    // InstanceName — последняя колонка.
     let instance_col = match header_line.find("InstanceName") {
         Some(c) => c,
         None => return Err("wnbd-client list: no InstanceName column".into()),
     };
-    // DiskNumber — вторая колонка.
     let disk_col = match header_line.find("DiskNumber") {
         Some(c) => c,
         None => return Err("wnbd-client list: no DiskNumber column".into()),
     };
-
     for line in lines {
-        if line.len() <= instance_col {
-            continue;
-        }
-        // InstanceName — слово начиная с instance_col (последнее поле в строке).
+        if line.len() <= instance_col { continue; }
         let row_name = line[instance_col..].split_whitespace().next().unwrap_or("").trim();
-        if row_name != disk_id {
-            continue;
-        }
-        // DiskNumber — слово начиная с disk_col.
+        if row_name != disk_id { continue; }
         if disk_col < line.len() {
-            let num_str = line[disk_col..].split_whitespace().next().unwrap_or("");
-            if let Ok(n) = num_str.parse::<u32>() {
+            if let Ok(n) = line[disk_col..].split_whitespace().next().unwrap_or("").parse::<u32>() {
                 return Ok(n);
             }
         }
     }
-    Err(format!("disk_id '{disk_id}' not found in wnbd-client list output;\nlist output:\n{list_output}"))
+    Err(format!("'{disk_id}' not found in:\n{list_output}"))
 }
+
