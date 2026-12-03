@@ -104,36 +104,51 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// Используется для привязки лицензий и для метки пробного периода. Возвращает
 /// `"unknown"`, если MachineGuid недоступен.
 pub fn machine_id() -> String {
-    use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 
-    let mut buf = [0u16; 128];
-    let mut size = std::mem::size_of_val(&buf) as u32;
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            windows::core::w!("SOFTWARE\\Microsoft\\Cryptography"),
-            windows::core::w!("MachineGuid"),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
-            Some(&mut size),
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return "unknown".into();
+        let mut buf = [0u16; 128];
+        let mut size = std::mem::size_of_val(&buf) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_LOCAL_MACHINE,
+                windows::core::w!("SOFTWARE\\Microsoft\\Cryptography"),
+                windows::core::w!("MachineGuid"),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+                Some(&mut size),
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return "unknown".into();
+        }
+        let chars = (size as usize / 2).saturating_sub(1);
+        let guid = String::from_utf16_lossy(&buf[..chars]);
+
+        let mut h = Sha256::new();
+        h.update(b"panic-vault/machine/v1");
+        h.update(guid.as_bytes());
+        hex_encode(&h.finalize()[..16])
     }
-    let chars = (size as usize / 2).saturating_sub(1);
-    let guid = String::from_utf16_lossy(&buf[..chars]);
 
-    let mut h = Sha256::new();
-    h.update(b"panic-vault/machine/v1");
-    h.update(guid.as_bytes());
-    hex_encode(&h.finalize()[..16])
+    #[cfg(not(windows))]
+    {
+        // Для MVP на Android пока возвращаем статичный ID
+        "android_mvp_device_id".into()
+    }
 }
 
 /// Каталог состояния приложения (создаётся при необходимости).
 fn state_dir(env_var: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        let dir = PathBuf::from("/data/user/0/org.ospab.panicvault/files/PanicVault_License");
+        std::fs::create_dir_all(&dir).ok()?;
+        return Some(dir);
+    }
     let base = std::env::var_os(env_var)?;
     let dir = PathBuf::from(base).join("PanicVault");
     std::fs::create_dir_all(&dir).ok()?;

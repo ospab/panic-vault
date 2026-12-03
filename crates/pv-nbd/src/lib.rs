@@ -39,6 +39,7 @@ const REP_ACK: u32 = 1;
 const REP_SERVER: u32 = 2;
 const REP_INFO: u32 = 3;
 const REP_ERR_UNSUP: u32 = 0x8000_0001;
+const REP_ERR_UNKNOWN: u32 = 0x8000_0006;
 
 const NBD_INFO_EXPORT: u16 = 0;
 
@@ -71,19 +72,54 @@ pub fn serve<A: ToSocketAddrs, B: BlockBackend>(
 
 /// Обслужить уже принятое соединение.
 pub fn serve_stream<B: BlockBackend>(
-    mut stream: TcpStream,
+    stream: TcpStream,
     mut volume: EncryptedVolume<B>,
 ) -> io::Result<()> {
+    serve_stream_named(stream, &mut volume, None).map(|_| ())
+}
+
+/// Обслужить соединение, требуя от клиента точное имя экспорта `expected`.
+///
+/// Имя экспорта — одноразовый случайный токен, который хелпер передаёт и серверу, и
+/// `wnbd-client map --export-name`. Так посторонний локальный процесс, успевший
+/// подключиться к порту раньше драйвера, не получит расшифрованные блоки.
+/// Возвращает `Ok(false)`, если клиент отвергнут (неверное имя) или прислал ABORT.
+pub fn serve_stream_named<B: BlockBackend>(
+    mut stream: TcpStream,
+    volume: &mut EncryptedVolume<B>,
+    expected: Option<&str>,
+) -> io::Result<bool> {
     stream.set_nodelay(true).ok();
-    if handshake(&mut stream, volume.total_bytes())? {
-        transmission(&mut stream, &mut volume)?;
+    if handshake(&mut stream, volume.total_bytes(), expected)? {
+        transmission(&mut stream, volume)?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
+}
+
+/// Имя экспорта из данных OPT_GO/OPT_INFO: u32 длина + имя + …
+fn go_export_name(data: &[u8]) -> &[u8] {
+    if data.len() < 4 {
+        return &[];
+    }
+    let n = u32::from_be_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    data.get(4..4 + n).unwrap_or(&[])
+}
+
+fn name_ok(expected: Option<&str>, got: &[u8]) -> bool {
+    match expected {
+        None => true,
+        Some(e) => {
+            // Сравнение без раннего выхода.
+            let e = e.as_bytes();
+            e.len() == got.len() && e.iter().zip(got).fold(0u8, |a, (x, y)| a | (x ^ y)) == 0
+        }
+    }
 }
 
 /// Fixed-newstyle handshake. Возвращает `true`, если пора переходить к передаче данных,
 /// `false` — если клиент прислал ABORT.
-fn handshake(s: &mut TcpStream, export_size: u64) -> io::Result<bool> {
+fn handshake(s: &mut TcpStream, export_size: u64, expected: Option<&str>) -> io::Result<bool> {
     wr_u64(s, NBDMAGIC)?;
     wr_u64(s, IHAVEOPT)?;
     wr_u16(s, HS_FLAG_FIXED_NEWSTYLE)?;
@@ -103,6 +139,9 @@ fn handshake(s: &mut TcpStream, export_size: u64) -> io::Result<bool> {
 
         match opt {
             OPT_EXPORT_NAME => {
+                if !name_ok(expected, &data) {
+                    return Ok(false); // старый стиль не умеет сообщать ошибку — просто рвём
+                }
                 // Ответ: размер(8) + transmission flags(2) + 124 нуля → сразу передача.
                 wr_u64(s, export_size)?;
                 wr_u16(s, TRANSMISSION_FLAGS)?;
@@ -111,6 +150,10 @@ fn handshake(s: &mut TcpStream, export_size: u64) -> io::Result<bool> {
                 return Ok(true);
             }
             OPT_GO | OPT_INFO => {
+                if !name_ok(expected, go_export_name(&data)) {
+                    reply(s, opt, REP_ERR_UNKNOWN, &[])?;
+                    return Ok(false);
+                }
                 send_export_info(s, opt, export_size)?;
                 if opt == OPT_GO {
                     return Ok(true);

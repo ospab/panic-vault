@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Panic Vault",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "org.ospab.panicvault",
   "build": {
     "frontendDist": "dist"
@@ -11,10 +11,10 @@
     "windows": [
       {
         "title": "Panic Vault",
-        "width": 980,
-        "height": 700,
-        "minWidth": 720,
-        "minHeight": 560,
+        "width": 1120,
+        "height": 740,
+        "minWidth": 480,
+        "minHeight": 520,
         "resizable": true
       }
     ],
@@ -25,13 +25,10 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
-    "resources": ["pv-mount.exe"],
-    "windows": {
-      "nsis": {
-        "installMode": "perMachine",
-        "installerHooks": "windows/hooks.nsh"
-      }
-    }
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/icon.ico"
+    ]
   }
 }

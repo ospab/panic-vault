@@ -14,3 +14,17 @@ opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
+
+# Argon2id в debug-сборке без оптимизаций открывает том десятки секунд.
+[profile.dev.package.argon2]
+opt-level = 3
+[profile.dev.package.blake2]
+opt-level = 3
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.xts-mode]
+opt-level = 3
+[profile.dev.package.pv-core]
+opt-level = 2
+[profile.dev.package.fatfs]
+opt-level = 2

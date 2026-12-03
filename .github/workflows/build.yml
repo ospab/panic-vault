@@ -1,7 +1,8 @@
-name: Build
+name: Build & Release
 
-# Windows-only. Runs on demand (Actions → Run workflow) and on version tags.
-# A tag push (vX.Y.Z) also publishes the installer to a GitHub Release.
+# Сборка Windows-установщика и Android APK.
+# • workflow_dispatch (Actions → Run workflow) — собрать и выложить артефакты прогона.
+# • push тега vX.Y.Z — дополнительно опубликовать GitHub Release с установщиком и APK.
 on:
   workflow_dispatch:
   push:
@@ -17,94 +18,152 @@ env:
 
 jobs:
   test:
-    name: Test core + license
+    name: Tests
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
-
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: cargo-test-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-test-
-
+      - uses: Swatinem/rust-cache@v2
       - name: cargo test
-        run: cargo test -p pv-core -p pv-license
+        run: cargo test -p pv-core -p pv-license -p pv-nbd -p pv-mount
 
-  installer:
-    name: Build NSIS installer
+  windows:
+    name: Windows installer
     needs: test
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
-
+      - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
         with:
           node-version: 20
 
       - name: Install Tauri CLI
-        run: npm install -g @tauri-apps/cli
+        run: npm install -g @tauri-apps/cli@2
 
-      # WinFsp: winfsp-sys links against it; installing here de-risks the build and
-      # matches the runtime dependency. (End users install WinFsp themselves too.)
-      - name: Install WinFsp
-        run: choco install winfsp -y --no-progress
+      - name: Build helper and NBD server
+        run: cargo build --release -p pv-mount -p pv-nbd
 
-      - uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: cargo-installer-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: cargo-installer-
+      # Ресурсы установщика и NSIS-хук лежат в отдельном конфиге: обычная сборка
+      # приложения (и Android) не должна требовать .exe-хелперов.
+      - name: Stage helpers as installer resources
+        shell: pwsh
+        run: |
+          Copy-Item target\release\pv-mount.exe crates\pv-app\pv-mount.exe
+          Copy-Item target\release\pv-nbd-serve.exe crates\pv-app\pv-nbd-serve.exe
+          # Среда выполнения MSVC для libwnbd.dll — рядом с wnbd-client (app-local).
+          foreach ($d in "msvcp140.dll", "vcruntime140.dll", "vcruntime140_1.dll") {
+            Copy-Item "$env:WINDIR\System32\$d" "third_party\wnbd\$d"
+          }
 
-      - name: Build elevated helper (pv-mount)
-        run: cargo build --release -p pv-mount
-
-      - name: Stage helper next to the app (bundled as a resource)
-        run: copy target\release\pv-mount.exe crates\pv-app\pv-mount.exe
-
-      # Resources + the installer hook live in a SEPARATE config so a plain
-      # `cargo build`/`cargo run` of the app does not require the staged helper
-      # (tauri-build validates resources at compile time). Only this bundling
-      # step, which merges the installer config, needs pv-mount.exe present.
-      - name: Build installer
+      - name: Build NSIS installer
         working-directory: crates/pv-app
         run: tauri build --bundles nsis --config tauri.installer.conf.json
 
       - name: Collect installer
         shell: pwsh
         run: |
-          $setup = Get-ChildItem "target\release\bundle\nsis" -Filter *-setup.exe -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $setup) {
-            Write-Error "NSIS installer was not produced"
-            Get-ChildItem "target\release\bundle" -Recurse -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName }
-            exit 1
-          }
-          Copy-Item $setup.FullName "PanicVault-setup.exe"
-          Write-Host "installer: $($setup.Name)"
+          $setup = Get-ChildItem "target\release\bundle\nsis" -Filter *-setup.exe | Select-Object -First 1
+          if (-not $setup) { Write-Error "NSIS installer was not produced"; exit 1 }
+          Copy-Item $setup.FullName "PanicVault-windows-setup.exe"
 
-      - name: Upload installer artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: PanicVault-windows-installer
-          path: PanicVault-setup.exe
+          name: windows-installer
+          path: PanicVault-windows-setup.exe
           if-no-files-found: error
 
-      - name: Publish to Release (on tag)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  android:
+    name: Android APK
+    needs: test
+    runs-on: ubuntu-latest
+    env:
+      NDK_VERSION: 28.2.13676358
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
         with:
-          files: PanicVault-setup.exe
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v3
+
+      - name: Install NDK
+        run: |
+          sdkmanager "ndk;${NDK_VERSION}" "build-tools;35.0.0" "platforms;android-36"
+          echo "NDK_HOME=$ANDROID_SDK_ROOT/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Tauri CLI
+        run: npm install -g @tauri-apps/cli@2
+
+      # Android требует cdylib; в Cargo.toml он не указан, потому что локальный
+      # windows-gnu линкер не собирает cdylib приложения такого размера.
+      - name: Enable cdylib for the Android build
+        run: sed -i 's/crate-type = \["rlib"\]/crate-type = ["staticlib", "cdylib", "rlib"]/' crates/pv-app/Cargo.toml
+
+      - name: Build APK
+        working-directory: crates/pv-app
+        run: tauri android build --apk --ci --target aarch64 --target armv7 --target x86_64
+
+      # Подпись: постоянным ключом из секретов, если он задан (ANDROID_KEYSTORE_B64,
+      # ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS), иначе одноразовым ключом сборки —
+      # такой APK ставится, но обновление поверх версии с другой подписью потребует удаления.
+      - name: Sign APK
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          set -e
+          UNSIGNED=$(find crates/pv-app/gen/android/app/build/outputs/apk -name '*-unsigned.apk' | head -n1)
+          echo "unsigned: $UNSIGNED"
+          BT="$ANDROID_SDK_ROOT/build-tools/35.0.0"
+          if [ -n "$KS_B64" ]; then
+            echo "$KS_B64" | base64 -d > release.jks
+            ALIAS="${KS_ALIAS:-panicvault}"
+          else
+            KS_PASS=$(openssl rand -hex 16)
+            ALIAS=panicvault
+            keytool -genkeypair -v -keystore release.jks -alias "$ALIAS" -keyalg RSA -keysize 2048 \
+              -validity 10000 -storepass "$KS_PASS" -keypass "$KS_PASS" -dname "CN=Panic Vault CI"
+          fi
+          "$BT/zipalign" -f -p 4 "$UNSIGNED" aligned.apk
+          "$BT/apksigner" sign --ks release.jks --ks-key-alias "$ALIAS" --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KS_PASS" --out PanicVault-android.apk aligned.apk
+          "$BT/apksigner" verify PanicVault-android.apk
+          rm -f release.jks
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: PanicVault-android.apk
+          if-no-files-found: error
+
+  release:
+    name: GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/PanicVault-windows-setup.exe
+            dist/PanicVault-android.apk
+          generate_release_notes: true

@@ -2,10 +2,21 @@
   "$schema": "https://schema.tauri.app/config/2",
   "bundle": {
     "resources": {
-      "pv-mount.exe": "pv-mount.exe"
+      "pv-mount.exe": "pv-mount.exe",
+      "pv-nbd-serve.exe": "pv-nbd-serve.exe",
+      "../../third_party/wnbd/wnbd-client.exe": "wnbd/wnbd-client.exe",
+      "../../third_party/wnbd/libwnbd.dll": "wnbd/libwnbd.dll",
+      "../../third_party/wnbd/wnbd.inf": "wnbd/wnbd.inf",
+      "../../third_party/wnbd/wnbd.sys": "wnbd/wnbd.sys",
+      "../../third_party/wnbd/wnbd.cat": "wnbd/wnbd.cat",
+      "../../third_party/wnbd/NOTICE.md": "wnbd/NOTICE.md",
+      "../../third_party/wnbd/msvcp140.dll": "wnbd/msvcp140.dll",
+      "../../third_party/wnbd/vcruntime140.dll": "wnbd/vcruntime140.dll",
+      "../../third_party/wnbd/vcruntime140_1.dll": "wnbd/vcruntime140_1.dll"
     },
     "windows": {
       "nsis": {
+        "installMode": "perMachine",
         "installerHooks": "windows/hooks.nsh"
       }
     }

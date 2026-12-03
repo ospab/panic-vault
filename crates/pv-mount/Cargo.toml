@@ -13,20 +13,30 @@ path = "src/lib.rs"
 name = "pv-mount"
 path = "src/main.rs"
 
+[features]
+# WinFsp-режим (собственная ФС поверх каталога тома). Приложение использует блочный режим
+# WNBD, поэтому по умолчанию выключено: winfsp-sys собирается только MSVC-тулчейном.
+winfsp = ["dep:winfsp", "dep:winfsp-sys", "dep:windows"]
+
 [build-dependencies]
-winfsp = "0.13"
+winfsp = { version = "0.13", optional = true }
 
 [dependencies]
-winfsp = "0.13"
-winfsp-sys = "0.12"
+winfsp = { version = "0.13", optional = true }
+winfsp-sys = { version = "0.12", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 getrandom = "0.2"
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
+    "Win32_System_Threading",
 ] }
-windows = { version = "0.61", features = [
+windows = { version = "0.61", optional = true, features = [
     "Win32_Foundation",
     "Win32_System_Registry",
     "Win32_System_LibraryLoader",

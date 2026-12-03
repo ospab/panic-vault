@@ -32,6 +32,25 @@ impl KdfParams {
         Self { m_cost_kib: 256 * 1024, t_cost: 4, p_cost: 1 }
     }
 
+    /// Сбалансированный профиль: 64 МиБ, 3 прохода — для слабых устройств и телефонов.
+    pub const fn standard() -> Self {
+        Self { m_cost_kib: 64 * 1024, t_cost: 3, p_cost: 1 }
+    }
+
+    /// Параноидальный профиль: 1 ГиБ, 6 проходов — открытие занимает несколько секунд.
+    pub const fn paranoid() -> Self {
+        Self { m_cost_kib: 1024 * 1024, t_cost: 6, p_cost: 1 }
+    }
+
+    /// Профиль по имени из настроек: "standard" | "strong" | "paranoid".
+    pub fn by_name(name: &str) -> Self {
+        match name {
+            "standard" => Self::standard(),
+            "paranoid" => Self::paranoid(),
+            _ => Self::strong(),
+        }
+    }
+
     /// Быстрый профиль **только для тестов** — не использовать в проде.
     pub const fn fast_for_tests() -> Self {
         Self { m_cost_kib: 8 * 1024, t_cost: 1, p_cost: 1 }

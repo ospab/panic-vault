@@ -25,6 +25,38 @@
     DetailPrint "WARNING: resources\pv-mount.exe is missing; raw-flash mounting will not work."
   ${EndIf}
 
+  ${If} ${FileExists} "$INSTDIR\resources\pv-nbd-serve.exe"
+    DetailPrint "Placing pv-nbd-serve.exe next to the app..."
+    CopyFiles /SILENT "$INSTDIR\resources\pv-nbd-serve.exe" "$INSTDIR"
+  ${EndIf}
+
+  ; WNBD (Windows Network Block Device): bundled so users do not have to install it
+  ; separately. Tauri may place resources either in $INSTDIR or $INSTDIR\resources;
+  ; the helper looks for $INSTDIR\wnbd\wnbd-client.exe, so normalise the location.
+  ${If} ${FileExists} "$INSTDIR\resources\wnbd\wnbd-client.exe"
+    CreateDirectory "$INSTDIR\wnbd"
+    CopyFiles /SILENT "$INSTDIR\resources\wnbd\*.*" "$INSTDIR\wnbd"
+  ${EndIf}
+
+  ; Install the driver only if no WNBD driver is present yet (e.g. from Ceph for
+  ; Windows); remember that we installed it so the uninstaller removes only its own.
+  ClearErrors
+  ReadRegStr $R2 HKLM "SYSTEM\CurrentControlSet\Services\wnbd" "ImagePath"
+  ${If} ${Errors}
+  ${AndIf} ${FileExists} "$INSTDIR\wnbd\wnbd.inf"
+    DetailPrint "Installing the WNBD driver..."
+    nsExec::ExecToLog '"$INSTDIR\wnbd\wnbd-client.exe" install-driver "$INSTDIR\wnbd\wnbd.inf"'
+    Pop $R3
+    ${If} $R3 == 0
+      WriteRegDWORD HKLM "Software\ospab\PanicVault" "InstalledWnbd" 1
+      DetailPrint "WNBD driver installed."
+    ${Else}
+      DetailPrint "WNBD driver installation failed (exit $R3); mounting as a drive will be unavailable."
+    ${EndIf}
+  ${Else}
+    DetailPrint "WNBD driver is already installed."
+  ${EndIf}
+
   ; A drive letter created by an elevated process lives in that elevated token's
   ; session, and the non-elevated Explorer (and the non-elevated GUI) do not see
   ; it. Since the raw-flash helper runs elevated, its Z: would be invisible.
@@ -89,6 +121,18 @@
   nsExec::ExecToLog 'schtasks.exe /Delete /TN "Panic Vault Elevated Helper" /F'
   Pop $R0
 
+  ; Remove the WNBD driver only if this installer put it there.
+  ReadRegDWORD $R4 HKLM "Software\ospab\PanicVault" "InstalledWnbd"
+  ${If} $R4 == 1
+  ${AndIf} ${FileExists} "$INSTDIR\wnbd\wnbd-client.exe"
+    DetailPrint "Removing the WNBD driver..."
+    nsExec::ExecToLog '"$INSTDIR\wnbd\wnbd-client.exe" uninstall-driver'
+    Pop $R5
+    DeleteRegValue HKLM "Software\ospab\PanicVault" "InstalledWnbd"
+  ${EndIf}
+  RMDir /r "$INSTDIR\wnbd"
+
   ; Copied up by the install hook, so the uninstaller has no record of it.
   Delete "$INSTDIR\pv-mount.exe"
+  Delete "$INSTDIR\pv-nbd-serve.exe"
 !macroend

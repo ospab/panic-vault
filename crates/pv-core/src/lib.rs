@@ -22,6 +22,8 @@ mod store;
 mod vault;
 mod volume;
 mod xts;
+pub mod fat;
+pub mod vaultfs;
 #[cfg(windows)]
 #[allow(unsafe_code)] // прямой I/O на физическое устройство через DeviceIoControl
 mod rawbackend;
@@ -37,6 +39,7 @@ pub use keyslot::{
 };
 pub use vault::{create_volume, open_volume, rekey_header};
 pub use volume::{BlockBackend, EncryptedVolume, InMemoryBackend};
+pub use fat::{FatIo, OwnedFatIo};
 pub use xts::{PayloadCipher, DEFAULT_SECTOR_SIZE};
 #[cfg(windows)]
 pub use rawbackend::RawBackend;

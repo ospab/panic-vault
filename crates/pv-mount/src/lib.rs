@@ -7,6 +7,8 @@
 //! Стратегия блокировки — `CoarseGuard` (WinFsp сериализует все колбэки), поэтому состояние
 //! под обычным `Mutex`, без гонок. Ключи живут только на Rust-стороне.
 
+#![cfg(feature = "winfsp")]
+
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};

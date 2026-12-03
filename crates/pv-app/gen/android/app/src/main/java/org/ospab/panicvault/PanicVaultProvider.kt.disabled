@@ -1,0 +1,181 @@
+package org.ospab.panicvault
+
+import android.database.Cursor
+import android.database.MatrixCursor
+import android.os.CancellationSignal
+import android.os.ParcelFileDescriptor
+import android.provider.DocumentsContract
+import android.provider.DocumentsProvider
+import java.io.File
+import java.io.FileNotFoundException
+import java.io.FileOutputStream
+import pv.Vault
+import pv.FileInfo
+import pv.openVault
+
+class PanicVaultProvider : DocumentsProvider() {
+
+    private val DEFAULT_ROOT_ID = "panic_vault_root"
+    private val DEFAULT_DOCUMENT_ID = "root"
+
+    // Singleton (or shared instance) of the open vault.
+    // In a real implementation, this would be set when the user logs in
+    // and cleared when they click 'Lock' in the UI.
+    companion object {
+        var currentVault: Vault? = null
+    }
+
+    override fun onCreate(): Boolean {
+        return true
+    }
+
+    override fun queryRoots(projection: Array<String>?): Cursor {
+        val flags = DocumentsContract.Root.FLAG_SUPPORTS_CREATE or
+                DocumentsContract.Root.FLAG_SUPPORTS_IS_CHILD
+        
+        val result = MatrixCursor(projection ?: arrayOf(
+            DocumentsContract.Root.COLUMN_ROOT_ID,
+            DocumentsContract.Root.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Root.COLUMN_TITLE,
+            DocumentsContract.Root.COLUMN_FLAGS,
+            DocumentsContract.Root.COLUMN_ICON,
+            DocumentsContract.Root.COLUMN_AVAILABLE_BYTES
+        ))
+
+        // If vault is not open, we probably shouldn't even show the root,
+        // or we can show it but queries will fail/prompt for password.
+        if (currentVault != null) {
+            result.newRow().apply {
+                add(DocumentsContract.Root.COLUMN_ROOT_ID, DEFAULT_ROOT_ID)
+                add(DocumentsContract.Root.COLUMN_DOCUMENT_ID, DEFAULT_DOCUMENT_ID)
+                add(DocumentsContract.Root.COLUMN_TITLE, "Panic Vault")
+                add(DocumentsContract.Root.COLUMN_FLAGS, flags)
+                // add(DocumentsContract.Root.COLUMN_ICON, R.mipmap.ic_launcher)
+                add(DocumentsContract.Root.COLUMN_AVAILABLE_BYTES, 1024 * 1024 * 100) // fake 100MB
+            }
+        }
+        return result
+    }
+
+    override fun queryDocument(documentId: String, projection: Array<String>?): Cursor {
+        val result = MatrixCursor(projection ?: arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_FLAGS
+        ))
+        
+        val vault = currentVault ?: throw FileNotFoundException("Vault is locked")
+
+        if (documentId == DEFAULT_DOCUMENT_ID) {
+            result.newRow().apply {
+                add(DocumentsContract.Document.COLUMN_DOCUMENT_ID, documentId)
+                add(DocumentsContract.Document.COLUMN_DISPLAY_NAME, "Panic Vault")
+                add(DocumentsContract.Document.COLUMN_MIME_TYPE, DocumentsContract.Document.MIME_TYPE_DIR)
+                add(DocumentsContract.Document.COLUMN_SIZE, 0)
+                add(DocumentsContract.Document.COLUMN_FLAGS, DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE)
+            }
+            return result
+        }
+
+        // It's a file or folder inside the vault.
+        // We have to list the parent directory to find its info, or we need a `stat` function in Rust.
+        // For MVP, we pretend we found it.
+        // Real implementation requires a `stat(path)` method in UDL.
+        
+        result.newRow().apply {
+            add(DocumentsContract.Document.COLUMN_DOCUMENT_ID, documentId)
+            add(DocumentsContract.Document.COLUMN_DISPLAY_NAME, documentId.substringAfterLast("/"))
+            add(DocumentsContract.Document.COLUMN_MIME_TYPE, "application/octet-stream")
+            add(DocumentsContract.Document.COLUMN_SIZE, 0)
+            add(DocumentsContract.Document.COLUMN_FLAGS, DocumentsContract.Document.FLAG_SUPPORTS_WRITE or DocumentsContract.Document.FLAG_SUPPORTS_DELETE)
+        }
+        
+        return result
+    }
+
+    override fun queryChildDocuments(
+        parentDocumentId: String,
+        projection: Array<String>?,
+        sortOrder: String?
+    ): Cursor {
+        val result = MatrixCursor(projection ?: arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_FLAGS
+        ))
+        
+        val vault = currentVault ?: throw FileNotFoundException("Vault is locked")
+        val path = if (parentDocumentId == DEFAULT_DOCUMENT_ID) "" else parentDocumentId
+        
+        val files = vault.listDir(path)
+        for (f in files) {
+            val docId = if (path.isEmpty()) f.name else "$path/${f.name}"
+            val mime = if (f.isDir) DocumentsContract.Document.MIME_TYPE_DIR else "application/octet-stream"
+            var flags = 0
+            if (f.isDir) flags = flags or DocumentsContract.Document.FLAG_DIR_SUPPORTS_CREATE
+            else flags = flags or DocumentsContract.Document.FLAG_SUPPORTS_WRITE or DocumentsContract.Document.FLAG_SUPPORTS_DELETE
+
+            result.newRow().apply {
+                add(DocumentsContract.Document.COLUMN_DOCUMENT_ID, docId)
+                add(DocumentsContract.Document.COLUMN_DISPLAY_NAME, f.name)
+                add(DocumentsContract.Document.COLUMN_MIME_TYPE, mime)
+                add(DocumentsContract.Document.COLUMN_SIZE, f.size)
+                add(DocumentsContract.Document.COLUMN_FLAGS, flags)
+            }
+        }
+
+        return result
+    }
+
+    override fun openDocument(
+        documentId: String,
+        mode: String,
+        signal: CancellationSignal?
+    ): ParcelFileDescriptor {
+        val vault = currentVault ?: throw FileNotFoundException("Vault is locked")
+
+        if (mode.contains("w")) {
+            // Write mode
+            // We create a pipe. Android writes to writeEnd. We read from readEnd and push to Rust.
+            val pipe = ParcelFileDescriptor.createReliablePipe()
+            val readEnd = pipe[0]
+            val writeEnd = pipe[1]
+
+            Thread {
+                try {
+                    ParcelFileDescriptor.AutoCloseInputStream(readEnd).use { input ->
+                        val bytes = input.readBytes()
+                        vault.writeFile(documentId, bytes)
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }.start()
+
+            return writeEnd
+        } else {
+            // Read mode
+            val bytes = vault.readFile(documentId)
+            
+            val pipe = ParcelFileDescriptor.createReliablePipe()
+            val readEnd = pipe[0]
+            val writeEnd = pipe[1]
+
+            Thread {
+                try {
+                    ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { out ->
+                        out.write(bytes)
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }.start()
+
+            return readEnd
+        }
+    }
+}

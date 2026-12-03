@@ -12,3 +12,10 @@ scratch/
 
 # staged elevated helper (кладётся рядом с приложением при сборке установщика)
 /crates/pv-app/pv-mount.exe
+/crates/pv-app/pv-nbd-serve.exe
+
+# Среда MSVC для WNBD копируется при сборке установщика
+/third_party/wnbd/msvcp140.dll
+/third_party/wnbd/vcruntime140*.dll
+/test.exe
+/test.pdb
