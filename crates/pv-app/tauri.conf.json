@@ -24,6 +24,8 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "ospab foundation",
+    "copyright": "© 2026 ospab foundation. GPL-3.0-or-later",
     "targets": "all",
     "icon": [
       "icons/32x32.png",

@@ -6,7 +6,7 @@ default-members = ["crates/pv-core", "crates/pv-app", "crates/pv-license", "crat
 [workspace.package]
 edition = "2021"
 license = "GPL-3.0-or-later"
-authors = ["ospab"]
+authors = ["ospab foundation"]
 repository = ""
 
 [profile.release]

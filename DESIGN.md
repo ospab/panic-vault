@@ -1,390 +1,175 @@
-# Anti-Forensic Vault («Panic Button») — дизайн-документ
+# Panic Vault: design
 
-Статус: черновик v0.1 (2026-08-12). Стадия — проектирование + старт крипто-ядра.
-Язык кода: Rust (идентификаторы — англ., доковые комментарии — рус.).
+Русская версия: [DESIGN.ru.md](DESIGN.ru.md). Applies to version 0.2.x.
 
----
+## 1. Threat model
 
-## 1. Концепция
+| # | Scenario | Attacker has | Protection |
+|---|---|---|---|
+| T1 | Lost or stolen device, powered off | the payload, unlimited time and compute | XTS-AES-256; header on another device; slow KDF |
+| T2 | Laptop and stick seized together | payload + header | password + key file; Argon2id |
+| T3 | Forced to reveal the password | the password | password alone is not enough with a key file; duress password burns the headers |
+| T4 | Running computer with an open vault taken | RAM, the open vault | Panic by button or global hotkey: keys zeroized, header destroyed in milliseconds |
+| T5 | Header tampered with or corrupted | ability to change header bytes | AES-256-GCM with associated data: any change is rejected |
+| T6 | Device inspected for encryption | a dump of the device | RAW mode: the stick is not partitioned, its image looks like noise |
+| T7 | Device seized, owner cannot act | long-term possession | inactivity timer: after N days without a password the headers burn |
 
-Криптографическое хранилище с защитой от **физического изъятия** (anti-forensic) на
-базе **разделения ключа и данных** (headerless volume):
+Out of scope: an attacker who has a running computer, every storage device, the real
+password and the key file at once; traces Windows keeps about attached USB devices;
+plaintext held in the memory of other programs; an attacker who images the devices before
+doing anything else (see [Limits](#limits)).
 
-- **Payload (тело)** — зашифрованные данные на внешнем USB-накопителе. Флешка **не
-  форматируется** ни в одну ФС; доступ напрямую к блочному устройству
-  (`\\.\PhysicalDriveX`). Для ОС — RAW, дамп = сплошной поток высокоэнтропийных байт.
-- **Header (голова)** — крошечная структура (единицы КБ): параметры KDF, соль,
-  зашифрованный мастер-ключ. Хранится **отдельно** от payload (на SSD хоста, маскируется
-  под кэш в `%APPDATA%`).
+## 2. Principles
 
-Без header payload криптографически недоступен; без payload header бесполезен.
+1. **Split key and data.** Without the header the payload is indistinguishable from random
+   bytes; without the payload the header is useless.
+2. **Defence in depth.** No single layer (password, key file, device) opens a vault on its
+   own.
+3. **Crypto-erase instead of overwrite.** Destroying a header under 1 KB is faster and more
+   reliable than overwriting gigabytes on flash memory.
+4. **Open design.** Security rests on standard algorithms and open code, not on obscurity.
+   No home-made cryptography: RustCrypto implementations only.
 
-### 1.1. Форма payload и выбор расположения
+## 3. Key hierarchy
 
-Payload поддерживает две формы (обе реализуют трейт `BlockBackend`):
+```
+password ──Argon2id(salt, memory, passes)──► pw_key (256 bit)
+                                                │
+key file (optional) ────────────────────────────┤
+                                                ▼
+                 HKDF-SHA256(salt, pw_key ‖ key file) ──► KEK (256 bit)
+                                                │
+                 AES-256-GCM(KEK, nonce, AAD = slot metadata)
+                                                │ unwraps
+                                                ▼
+                         master key (512 bit = 2 × 256)
+                                                │
+                         XTS-AES-256 (tweak = sector number)
+                                                ▼
+                                payload sectors (4 KiB)
+```
 
-- **RAW-устройство** (`\\.\PhysicalDriveX`) — максимально скрытно: для ОС диск не размечен,
-  нет ФС-метаданных, дамп = чистый шум. Требует отдельной флешки и админ-доступа.
-- **Файл-контейнер `vault.bin`** (`FileBackend`) — обычный файл на любой ФС; расположение
-  выбирает пользователь в приложении: **внутренний диск** или **USB-носитель**. Удобно
-  (не нужна выделенная RAW-флешка), портируемо.
+- **Argon2id** (RFC 9106): memory-hard, so GPUs and ASICs gain little. Profiles:
+  standard 64 MiB / 3 passes, strong 256 MiB / 4 passes (default), paranoid 1 GiB / 6
+  passes.
+- **HKDF-SHA256** (RFC 5869) binds the key file in: without any factor the KEK cannot be
+  computed.
+- **AES-256-GCM** (NIST SP 800-38D) wraps the master key; slot metadata (KDF parameters,
+  salt, nonce) is authenticated as AAD, so substituting it is detected.
+- **XTS-AES-256** (IEEE 1619, NIST SP 800-38E) is the standard for sector encryption, as in
+  BitLocker, VeraCrypt and LUKS: same length, random access, equal plaintext blocks differ
+  per sector. It gives confidentiality, not integrity.
 
-Правила и честные оговорки по `vault.bin`:
+Changing the password re-wraps the master key; the data is not re-encrypted. Several slots
+can open one master key with different factor sets, as in LUKS.
 
-1. **`vault.bin` = только payload.** Заголовок хранится отдельно (см. §5) и **обязан лежать
-   на другом носителе**, иначе разделение header/payload — суть всей защиты — обнуляется, и
-   стойкость сводится только к паролю/факторам.
-2. **Внутренний диск — осознанный даунгрейд.** Если и `vault.bin`, и заголовок на одной
-   машине, теряются свойства «payload физически уносится» и «паника по извлечению USB».
-   Криптостойкость (многофакторность, скрытые тома, erase-key) сохраняется, но anti-forensic
-   модель ослабевает. Приложение обязано **явно** это показывать при выборе.
-3. **Файл слабее RAW.** Контейнер живёт в ФС хоста: теневые копии (VSS), журнал ФС,
-   дефрагментация, temp-копии, а имя `vault.bin` очевидно выдаёт шифроконтейнер. RAW этого
-   избегает. Дениабилити при любой форме даёт только скрытый том (§6).
+## 4. Header format (v1)
 
-Приложение (Tauri) даёт chooser расположения `vault.bin` и **принуждает** заголовок на
-другой носитель (или явно предупреждает при отказе).
-
----
-
-## 2. Модель угроз
-
-Сценариев реально два:
-
-1. **Изъятие «вхолодную»** — ноут и/или флешку забрали выключенными. У атакующего есть
-   железо, но нет пароля. Защита работает **пассивно** за счёт медленного KDF (Argon2id).
-2. **Изъятие «вгорячую»** — пришли/выломали дверь, пока пользователь за разблокированной
-   машиной. Мастер-ключ уже в RAM. Это тяжёлый сценарий.
-
-**Триггер паники — только ручной/физический.** Автоматически определять «кто за дверью»
-мы **не** пытаемся (ложные срабатывания в обе стороны). Вместо этого ловим **потерю
-контроля** — событие, агностичное к личности атакующего:
-
-- dead-man switch (тип BusKill): ноут оттащили — USB-«поводок» рвётся — паника;
-- авто-лок по простою / закрытию крышки / блокировке сессии / уходу в сон.
-
-### 2.1. Честная стена (rubber-hose)
-
-Если у атакующего **одновременно**: живая машина + всё железо + **настоящий** (не decoy)
-пароль + он знает, что искать, + это внутри окна доступности внешнего фактора — **не
-спасает ничего**. Это теорема, а не дефект реализации (xkcd 538). Мы её **принимаем** и
-проектируем защиту как **вынос обязательного фактора за пределы** множества
-{пароль в голове, изъятое железо, действие пользователя}.
-
-### 2.2. Требование заказчика
-
-Скрыть данные **даже если** (а) паника не была нажата **и** (б) атакующий знает пароль.
-Следствие: **пароль не должен быть достаточным**. Отсюда — многофакторность (§4) и
-дениабилити (§6).
-
----
-
-## 3. Принцип защиты: много слоёв, ни один не открывает том сам
-
-| Слой | Что бьёт | Цена / оговорка |
+| Field | Bytes | Purpose |
 |---|---|---|
-| Скрытый том (decoy + hidden) | «знают пароль» → отдаёшь рабочий decoy-пароль | дениабилити — поза, не крипто-гарантия |
-| Duress-пароль | ввод под принуждением → decoy + тихий burn/revoke | помогает, если отдаёшь именно его |
-| Многофакторный ключ (пароль + erase-key) | «знают пароль»: он 1 из N | erase-key где-то живёт (§8) |
-| Удалённый key-share (onion) + канарейка | «скрыть без паники»: share истекает сам | нужна сеть; риск локаута/сервера |
-| Двухуровневая паника + dead-man switch + авто-лок | «не успел нажать»; окно ключа в RAM | — |
-| RAM-гигиена + журнал + write-through | cold-boot/hiberfil; целостность | — |
+| magic | 8 | `PANICVLT` |
+| format_version | 2 | = 1 |
+| sector_size | 4 | XTS sector size |
+| slot_count | 2 | number of key slots |
+| slots | slot_count × ~100 | key slots |
+| *slot:* kdf_algo, m_cost, t_cost, p_cost | 1 + 4 + 4 + 4 | Argon2id parameters |
+| requires_keyfile | 1 | key file required |
+| aead_algo | 1 | AES-256-GCM |
+| salt, nonce | 16 + 12 | KDF salt, GCM nonce |
+| wrapped_len, wrapped | 2 + 80 | wrapped master key (64) + tag (16) |
 
----
+The parser returns an error on any malformed input and never panics.
 
-## 4. Иерархия ключей (Вариант B — многофакторный)
+## 5. Volume layout
 
-```
-пароль ──Argon2id(salt)──► pw_key(32)
-                                   │
-erase-key(32, опц.)────────────────┤
-                                   ▼
-                     HKDF-SHA256(salt, ikm = pw_key ‖ erase-key) ──► KEK(32)
-                                   │
-                     AES-256-GCM(KEK, nonce, AAD=метаданные слота)
-                                   │  разворачивает
-                                   ▼
-                          master_key(64) = два 256-битных ключа
-                                   │
-                          XTS-AES-256(master_key, tweak = номер сектора)
-                                   │
-                                   ▼
-                            payload на USB (посекторно)
-```
+The decrypted volume is an ordinary disk: an MBR and one FAT partition starting at 1 MiB.
+The same vault can therefore be opened in three ways without conversion: by the built-in
+file manager, by Windows as a mounted drive, and by the Android app. FAT32 limits a single
+file to 4 GiB.
 
-Обоснования:
+Formatting goes through an in-memory sector cache and is written in blocks of up to 1 MiB:
+fatfs writes 512-byte pieces, and writing each of them into a 4 KiB XTS sector on a USB
+stick was many times slower.
 
-- **Argon2id** — устойчив к GPU/ASIC-перебору, гибридный (data-independent +
-  data-dependent). Параметры хранятся в header.
-- **XTS-AES-256 для payload** — стандарт секторного шифрования (BitLocker/VeraCrypt/LUKS):
-  length-preserving, tweak = номер сектора, произвольный доступ, рваная запись портит один
-  сектор. (Даёт конфиденциальность, не аутентичность — приемлемо для «у врага сырой флеш».)
-- **AES-256-GCM для обёртки мастер-ключа** — редкая запись, нужен nonce+тег, AAD связывает
-  метаданные слота (подделка солей/параметров → провал аутентификации).
-- **erase-key** — эфемерный фактор, «дом» которого выбирается в §8. Его уничтожение и есть
-  необратимая «Паника».
+## 6. Panic and seizure protection
 
----
+Two levels:
 
-## 5. Формат header (v1)
+- **Lock**: zeroize the master key and derived keys (the `zeroize` crate) and unmount.
+  Reversible.
+- **Burn**: the same plus overwriting the headers with random bytes. Irreversible.
 
-Явный бинарный формат (контролируем каждый байт; парсер обязан быть устойчив к
-некорректному вводу — ошибки, не паники). Мастер-ключ хранится в header **только**
-завёрнутым внутри keyslot'ов; keyslot'ы одного header оборачивают **один и тот же**
-мастер-ключ под разными наборами факторов (модель LUKS: несколько учёток на один том).
+Order: block I/O → zeroize keys → unmount → destroy headers. By default *burn* covers every
+vault the app knows about (recent list, local folder), not only the open ones.
 
-```
-Заголовок:
-  magic            8   "PANICVLT"
-  format_version   u16 (=1)
-  sector_size      u32 (XTS data unit тома; backend обязан совпадать)
-  slot_count       u16
-  slots            slot_count × KeySlot
+On Windows the app runs in the background: starts at sign-in, lives in the tray and
+registers a global hotkey, so panic works while the window is closed. A second launch
+focuses the running instance.
 
-KeySlot:
-  kdf_algo         u8  (1 = Argon2id)
-  m_cost_kib       u32
-  t_cost           u32
-  p_cost           u32
-  requires_keyfile u8  (0/1 — нужен ли erase-key/keyfile)
-  aead_algo        u8  (1 = AES-256-GCM)
-  salt             16
-  nonce            12
-  wrapped_len      u16 (= 80: master_key 64 + тег 16)
-  wrapped          wrapped_len
-```
+**Duress password.** Only a random salt and an Argon2id hash are stored. Every password
+entry (open, mount, change password, resize) is first compared with it in constant time.
+On a match the headers of all known vaults are destroyed and the usual "Wrong password, key
+file or header" error is shown; the recent list is kept, so nothing gives the trigger away.
 
-AAD обёртки = magic ‖ format_version ‖ (m,t,p) ‖ salt ‖ nonce ‖ requires_keyfile.
+**Inactivity timer.** With a period of N days (1–30), if no password is entered successfully
+for N days, the headers are destroyed. Merely launching the app does not count, otherwise
+anyone holding the device could postpone it. Checked at start and every 5 minutes while the
+app runs; on Android also by WorkManager about once an hour, even when the app is closed.
 
-Скрытый том (§6) — это **отдельный** header со своим мастер-ключом, физически спрятанный
-в «свободном» пространстве payload и неотличимый от случайного паддинга.
-
----
-
-## 6. Дениабилити: скрытые тома + duress
-
-- **Decoy-том** открывается «обычным» паролем — безобидные, но правдоподобные файлы.
-- **Hidden-том** — второй мастер-ключ; его header размещён так, что существование
-  математически недоказуемо (в шуме payload).
-- **Duress-пароль** — открывает decoy **и** тихо запускает burn/revoke.
-
-Известные ограничения (закладываем честно): дениабилити слабеет, если у атакующего есть
-несколько снимков диска во времени; decoy надо иногда обновлять, иначе он выглядит
-подозрительно «мёртвым».
-
----
-
-## 7. Режим «Паника»
-
-Двухуровневый:
-
-- **Уровень 1 «Замок»** — `zeroize` ключей в RAM + жёсткий размонтаж. **Обратимо**:
-  вернулся, ввёл пароль — том на месте.
-- **Уровень 2 «Сжечь»** — то же + **уничтожение erase-key**. **Необратимо**, даже для
-  владельца. Против принуждения.
-
-Порядок (всё — миллисекунды, приоритет = убить ключ, не сохранить данные):
-
-1. Заморозить новый I/O (флажок, мгновенно).
-2. `zeroize` мастер-ключа и производных (+ erase-key на уровне 2) — **первым**.
-3. Снести маунт: force-unmount, инвалидация кэша ОС, kill процессов-потребителей (Tor Browser).
-4. (best-effort, уже после смерти ключа) перезапись header — на флеше ненадёжно (FTL),
-   на уровне 2 не нужно.
-
-**Целостность тома** обеспечивается не «дозаписью перед закрытием», а:
-
-- **малым окном грязных данных** (монтируем write-through / частые барьеры) — флашить
-  почти нечего;
-- **журналируемой ФС**: убийство ключа посреди записи = для тома обычный обрыв питания,
-  журнал откатит последнюю транзакцию, том смонтируется чистым.
-
-Триггеры паники: горячая клавиша (основной ручной), dead-man switch, авто-лок.
-
----
-
-## 8. Где живёт erase-key (внешний фактор)
-
-Решение: **офлайн-ядро самодостаточно**, удалённый слой — опционален.
-
-- **TPM 2.0 (по умолчанию, офлайн)** — erase-key запечатан в TPM (опц. + PIN с
-  анти-хаммерингом). Плюс: не унести диск на крэк-ферму. Минус: привязка к машине (теряется
-  переносимость флешки на другой хост). «Сжечь» = `tpm2 evict` объекта.
-- **Отдельный физический токен** — переносимо, но носишь с собой.
-- **Удалённый Tor key-share + канарейка (опциональный «максимум»)** — даёт «истекает без
-  паники» (не покормил канарейку → сервер стёр share). Минус: mount требует сети, риск
-  локаута/изъятия сервера. Поэтому — надстройка над офлайн-ядром, а не обязательный слой.
-
----
-
-## 9. Монтирование (развилка №2 — решено: WinSpd)
-
-Нужен **декодированный блочный поток как виртуальный диск**, поверх которого Windows сам
-поставит настоящую **NTFS/exFAT** → журналирование получаем **бесплатно**.
-
-- WinFsp — это ФС-уровень (FUSE-для-Windows), он **не** даёт блочное устройство.
-- **WinSpd** (Windows Storage Proxy Driver, тот же автор, что WinFsp) — user-mode
-  **блочное** устройство. Это правильный инструмент: наш процесс отдаёт расшифрованные
-  секторы, Windows монтирует NTFS сверху.
-- Fallback (если WinSpd окажется сырым): WinFsp + собственная ФС **и собственный журнал**
-  (дорого) — избегаем.
-
-RAM-гигиена (§7) применяется независимо от слоя монтирования.
-
----
-
-## 10. RAM-гигиена (мирное время)
-
-- Мастер-ключ расшифровывается **только в RAM**; `VirtualLock` держит страницы (не в
-  pagefile).
-- `VirtualLock` **не** закрывает: hiberfil.sys (гибернация пишет всю RAM), crash dump,
-  cold-boot, DMA (Thunderbolt/PCILeech). Меры: отключить гибернацию, лочиться **до** сна,
-  держать ключ замаскированным/расщеплённым, собирать перед крипто-операцией и `zeroize`
-  сразу после, агрессивный авто-лок.
-- Приложения (Tor Browser) настраиваются на работу строго с `Z:`.
-
----
-
-## 11. Что вне гарантий (честные пределы)
-
-- Открытые данные в RAM **чужих** процессов (профиль/история Tor Browser) — их не занулить
-  из нашего адресного пространства; kill помогает, но страницы живут до перезаписи →
-  cold-boot остаётся риском.
-- Windows логирует факт подключения устройства (USBSTOR, SetupAPI) **независимо** от нас,
-  даже для RAW-флешки. Плюс Prefetch/AmCache/$MFT/ETW по нашему exe. «Следов не было» —
-  недостижимо. Честная цель: **«содержимое недоступно»**, не «факта не было».
-- RAW-флешка сама по себе — **не** дениабилити (шум = маркер шифрования). Дениабилити даёт
-  только скрытый том (§6).
-
----
-
-## 12. Дорожная карта (MVP-срезы)
-
-**Статус MVP (доставлено 2026-08-12):** крипто-ядро `pv-core` (28 тестов) + Tauri-приложение
-`pv-app` — портативный шифро-локер: выбор расположения `vault.bin` (внутренний/USB, с
-предупреждением о едином носителе), файловый менеджер внутри тома (добавить/извлечь/удалить),
-кнопка «Паника» (сжечь заголовок + zeroize). Собирается (`cargo build -p pv-app`) и
-запускается. Монтирование `Z:` (WinSpd) — вне MVP, следующий milestone (п.2).
-
-1. **`pv-core` — крипто-ядро.** Формат header, keyslot'ы, иерархия ключей
-   (Argon2id → KEK → wrap master key), XTS payload. Без ОС/TPM/монтирования. Честные тесты.
-   - [x] header + keyslot: seal/open мастер-ключа, много факторов, сериализация, тесты подделки
-   - [x] XTS-AES-256 (`xts.rs`): encrypt/decrypt сектор и область; свойства корректности
-     (round-trip, зависимость от позиции, sector==area, чужой ключ не восстанавливает)
-   - [x] абстракция payload-устройства (`volume.rs`: трейт `BlockBackend`,
-     `InMemoryBackend`, `EncryptedVolume` — плейнтекст-секторное I/O поверх шифра)
-   - [ ] **TODO:** байт-точный KAT против IEEE-1619 (нужны сверенные векторы; конформность
-     сейчас держится на апстрим-тестах крейта `xts-mode`). Рассмотреть bump `xts-mode` 0.5→0.6.
-   - [x] интеграция (`vault.rs`): `create_volume` (→ байты header + том) и
-     `open_volume` (header+факторы+backend → том); sector_size сверяется до разворота ключа.
-     Сквозной тест create→write→persist→reopen→read зелёный.
-   - **Итог: пункт 1 закрыт — 22 теста зелёные.**
-2. **Монтирование — РЕАЛИЗОВАНО** (`crates/pv-mount`, проверено вживую на `V:`). Через
-   **WinFsp** (как в исходной спеке), а не WinSpd: плоская ФС поверх `VaultStore`. Диск
-   (напр. `Z:`) с полноценными чтением/записью/списком/удалением/переименованием;
-   шифрование на лету (XTS), данные оседают в `vault.bin`, переживают перемонтаж; неверный
-   пароль отклоняется. CLI: `pv-mount create|mount`. Стратегия `CoarseGuard` (колбэки
-   сериализованы). DLL WinFsp подгружается из реестра (фича `system` не годится — тянет
-   отсутствующую SDK-часть).
-   - Ограничения: плоское пространство имён (без подкаталогов); собственная ФС без журнала.
-     Блочный путь (WinSpd + настоящая NTFS сверху = журнал бесплатно) остаётся возможной
-     будущей альтернативой, но требует установленного WinSpd.
-3. **Panic-демон**: два уровня, много триггеров (hotkey, dead-man switch, авто-лок).
-4. **TPM-привязка** erase-key; затем опциональная канарейка (Tor onion).
-5. **Скрытые тома** (decoy + hidden) + duress-пароль.
-6. UI (Tauri) — в последнюю очередь.
-
----
-
-## 13. Стек и структура репозитория
-
-- Ядро/крипто: Rust — `argon2`, `aes-gcm`, `hkdf`+`sha2`, `zeroize`, `getrandom`.
-  `#![forbid(unsafe_code)]` в pure-ядре.
-- ФС/монтирование: WinSpd (§9).
-- Панель/лицензии (в перспективе): Tauri + офлайн-ECDSA.
+## 7. Components
 
 ```
-panic-vault/
-  DESIGN.md            ← этот документ
-  README.md            ← сборка/запуск
-  Cargo.toml           ← воркспейс
-  crates/
-    pv-core/           ← чистое крипто-ядро (без ОС): header, XTS, volume, store
-    pv-app/            ← Tauri MVP: бэкенд-команды + статический фронтенд (dist/)
-    pv-mount/          ← монтирование через WinFsp (Windows): CLI create|mount → диск Z:
-    pv-license/        ← офлайн-лицензии (Ed25519) + пробный период; бинарь pv-keygen
+ pv-app (Tauri 2): UI, commands, panic,      pv-core: header · keyslot · kdf · xts
+ tray, hotkey, timer ─────── direct calls ──► volume · file/raw backend · vaultfs (FAT)
+      │ op.json / progress.json
+      ▼
+ pv-mount (elevated, scheduled task) ──► pv-nbd-serve ──► WNBD ──► drive Z:
+                                    └──► pv-nbd-serve --raw ──► (encrypted sectors) ──► pv-app
 ```
 
----
+- **pv-core** has no OS dependencies and no `unsafe` except the raw Windows device module.
+  Keys exist only on the Rust side and never reach the web UI.
+- **pv-mount** is the only elevated part. The installer registers it as a scheduled task,
+  so UAC is asked once at installation. The app passes a request in `op.json`, which the
+  helper shreds right after reading. The helper refuses the system disk: it finds the
+  physical disk that holds the Windows folder and never lists or accepts it.
+- **Mounting as a drive:** the helper opens the vault, starts `pv-nbd-serve` (password and a
+  one-time export token over stdin), and the WNBD driver connects with that token; Windows
+  reads the FAT itself. NBD FLUSH/FUA are honoured, the file is opened write-through.
+- **Opening a RAW stick in the app** (no admin rights in the app): the helper starts
+  `pv-nbd-serve --raw`, which serves the **encrypted** sectors over 127.0.0.1 to one client
+  with a one-time token. The app connects with `NbdClient` (a cache of 256 KiB ciphertext
+  blocks, write-through) and decrypts itself. The password and keys never reach the helper.
+  The server exits when the app disconnects (lock, panic, exit) or if no one connects
+  within a minute.
+- **Android:** the same app and core built by Tauri 2. Vaults live in the app's private
+  folder; `DeadmanWorker` (Kotlin, WorkManager) runs the inactivity timer.
 
-## 15. Сырые флешки (RAW) и elevation без повторного UAC
+## 8. Limits
 
-**RAW-backend** (`pv-core/rawbackend.rs`, только Windows, единственный модуль с `unsafe`):
-прямой I/O на `\\.\PhysicalDriveX` минуя ФС. `init_device` уничтожает разделы
-(`Clear-Disk`) + dismount, `open` работает по секторам. **Важно:** не используем
-`FILE_FLAG_NO_BUFFERING` — он требует выравнивания адреса буфера по сектору, чего `Vec` не
-даёт (ловится `ERROR_INVALID_PARAMETER` на записи — именно это ломало запись); наши смещения
-кратны 4096, поэтому достаточно `WRITE_THROUGH`.
+- Overwriting a header on flash memory does not guarantee the old blocks are physically
+  erased (wear levelling, FTL). Keep the header on a device you can physically destroy, or
+  use a key file: destroying it is equivalent to panic.
+- XTS provides confidentiality, not integrity of the data (as in BitLocker and VeraCrypt).
+- The duress password and the inactivity timer only work against someone who uses the
+  device itself. A forensic examiner images the devices first and works on the copy;
+  against that, protection rests on the split devices, the password and the key file.
+- On a computer the timer is checked only while the app runs (it starts with Windows); if
+  the computer is off, the check happens at the next start. Android may delay background
+  work in power-saving modes.
+- While a vault is open its key is in RAM, as with every disk encryption tool. Turn the
+  computer off rather than sleeping when travelling, and disable hibernation.
+- Windows logs that a USB device was attached; the app hides the contents, not the fact of
+  use.
+- When mounting, the helper briefly receives the password through `op.json`, which is
+  shredded immediately; moving to a named pipe is planned.
+- Hidden volumes and keeping the key file in a TPM are not implemented yet.
 
-**Проблема прав.** Доступ к `\\.\PhysicalDriveX` требует администратора. Запускать всё
-приложение под админом = UAC на каждый запуск — неприемлемо.
+## 9. Tests
 
-**Решение (как в ostp): Scheduled Task, зарегистрированная установщиком.**
-- Установщик (NSIS, уже elevated, `windows/hooks.nsh`) регистрирует задачу
-  «Panic Vault Elevated Helper» → `pv-mount.exe elevated %LOCALAPPDATA%\PanicVault\op.json`,
-  principal = `S-1-5-32-545` (BUILTIN\Users), `RunLevel Highest`, без триггера.
-- **Ключевая деталь:** после регистрации выставляется security descriptor задачи
-  `D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GRGX;;;BU)` — иначе стартовать её сможет только админ, и GUI
-  снова упрётся в UAC. С GRGX для BU обычный пользователь запускает её без консента.
-- GUI (не elevated) пишет запрос в `op.json` и делает `schtasks /Run` → хелпер стартует
-  elevated **без UAC**. UAC спрашивается один раз — при установке.
-
-**Передача секрета (честная оговорка).** Сейчас пароль кладётся в `op.json`, а хелпер
-**немедленно затирает** файл (random + delete) до операции. Это транзитная запись на диск в
-каталоге под ACL пользователя — для anti-forensic-продукта слабое место. Более строгий
-вариант (TODO): named pipe (пароль только в RAM). Реализация лежит на named-pipe-канале.
-
-**Жизненный цикл mount.** `mount`-операция держит elevated-процесс живым (WinFsp-диспетчер) и
-пишет PID в `mount-<letter>.pid`; `unmount` читает PID и убивает процесс (оба elevated) →
-WinFsp размонтирует. GUI проверяет появление диска через `drive_ready`.
-
-**Статус:** код есть и компилируется, но **не протестирован вживую мной** — тест сырого
-устройства рискует данными не той флешки, а установка задачи меняет систему. Проверять на
-запасной флешке и на собранном установщике.
-
----
-
-## 14. Лицензирование и DRM
-
-**Схема.** Ключ = `PV1.<base64url(payload)>.<base64url(подпись Ed25519)>`. Payload — JSON:
-продукт, редакция, кому, дата выдачи, опционально срок (`x`) и привязка к машине (`m`).
-Приложение проверяет подпись встроенным публичным ключом (`PV_LICENSE_PUBKEY` при сборке).
-Приватный ключ живёт только у издателя (`.keys/`, в `.gitignore`).
-
-**Идентификатор машины** — SHA-256 от Windows `MachineGuid`, усечённый до 16 байт. Показан в
-UI, чтобы покупатель мог прислать его для привязанного ключа.
-
-**Пробный период — 3 дня.** Запись `PVTRIAL1|first_run|last_seen|tag` дублируется в
-`%LOCALAPPDATA%` и `%APPDATA%`; `tag` — SHA-256 от pepper + machine id + значений. При чтении
-берётся **самый ранний** `first_run` и **самый поздний** `last_seen`, поэтому удаление одной
-копии не продлевает триал. Перевод часов назад (`now + 60 < last_seen`) переводит в Expired.
-
-**Что ограничивается.** Только создание новых томов и монтирование диска. Открытие
-существующих томов, чтение и извлечение файлов доступны всегда — блокировать доступ к
-собственным данным пользователя из-за лицензии недопустимо для хранилища (иначе истёкший
-триал = потеря данных).
-
-**Честные пределы (важно для бизнес-модели):**
-
-1. Проверка исполняется на машине пользователя → её можно вырезать патчем бинарника. Любой
-   клиентский DRM ломается; вопрос лишь в цене. Подделать ключ без приватного ключа — нельзя
-   (это криптография, а не обфускация).
-2. Метка триала — защита от случайной правки файла, а не от целенаправленной чистки.
-3. **Конфликт с GPL-3.0:** текущая лицензия репозитория даёт пользователям право изменять и
-   распространять код, включая удаление проверок лицензии. Продавать закрытый продукт с DRM
-   на GPL-кодовой базе — противоречиво. Права на код принадлежат автору, поэтому вариант
-   один: сменить лицензию (проприетарная / dual-license) до начала продаж. **Решение за
-   владельцем; сейчас в репозитории GPL-3.0.**
-4. Усиление (серверная активация, привязка к железу, анти-отладка, обфускация) даёт убывающую
-   отдачу и бьёт по честным пользователям (офлайн-режим, замена железа). Для anti-forensic
-   инструмента, который ценят за приватность, серверная активация — репутационный минус:
-   она сообщает вашему серверу, кто и когда запускает продукт.
+`cargo test -p pv-core -p pv-license -p pv-mount -p pv-nbd` runs 54 tests, also on every push
+in GitHub Actions. They check, among others: a wrong password or a missing key file does
+not open a vault; a changed wrapped key or salt is detected; malformed headers are rejected
+without panics; the device holds ciphertext, not plaintext; equal plaintext differs per
+sector; data survives reopening and resizing; the system disk is detected; the NBD client
+over a raw export works and does not read the whole device.
