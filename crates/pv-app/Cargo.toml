@@ -1,6 +1,6 @@
 [package]
 name = "pv-app"
-version = "0.2.0"
+version = "0.2.1"
 edition.workspace = true
 license.workspace = true
 description = "Panic Vault — шифрованные хранилища с кнопкой Паники"
