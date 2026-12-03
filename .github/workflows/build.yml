@@ -88,7 +88,10 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      # По умолчанию action ставит устаревший пакет `tools`, которого больше нет в SDK.
       - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
 
       - name: Install NDK
         run: |
