@@ -172,6 +172,8 @@ fn set_autostart(enabled: bool) {
 fn set_autostart(_: bool) {}
 
 #[cfg(mobile)]
+pub fn show_main(_: &tauri::AppHandle) {}
+#[cfg(mobile)]
 pub fn setup_background(_: &tauri::AppHandle, _: bool) {}
 #[cfg(mobile)]
 pub fn apply_background(_: &tauri::AppHandle, _: bool) {}
