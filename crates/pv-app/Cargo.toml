@@ -30,6 +30,7 @@ name = "pv_app"
 crate-type = ["rlib"]
 
 [target.'cfg(windows)'.dependencies]
+pv-nbd = { path = "../pv-nbd" }
 windows-sys = { version = "0.52", features = [
     "Win32_Foundation",
     "Win32_System_IO",

@@ -10,13 +10,76 @@
 //!
 //! Реализован «fixed newstyle» handshake (опции `EXPORT_NAME`, `INFO`, `GO`, `LIST`, `ABORT`)
 //! и фаза передачи (`READ`/`WRITE`/`FLUSH`/`TRIM`/`DISC`) с простыми ответами.
+//!
+//! Второй режим — [`RawExport`]: сервер отдаёт **зашифрованные** секторы устройства как есть,
+//! без ключей. Так помощник с правами администратора даёт приложению доступ к RAW-флешке, а
+//! расшифровывает её само приложение через [`NbdClient`]: пароль и ключи помощнику не нужны.
 
 #![forbid(unsafe_code)]
 
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
 
+use std::sync::Mutex;
+
 use pv_core::{BlockBackend, EncryptedVolume};
+
+/// То, что сервер отдаёт клиенту: расшифрованный том или сырые секторы устройства.
+pub trait Export {
+    fn size(&self) -> u64;
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> pv_core::Result<()>;
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> pv_core::Result<()>;
+    fn flush(&mut self) -> pv_core::Result<()>;
+}
+
+impl<B: BlockBackend> Export for EncryptedVolume<B> {
+    fn size(&self) -> u64 {
+        self.total_bytes()
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> pv_core::Result<()> {
+        self.read_bytes(offset, buf)
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> pv_core::Result<()> {
+        self.write_bytes(offset, data)
+    }
+    fn flush(&mut self) -> pv_core::Result<()> {
+        EncryptedVolume::flush(self)
+    }
+}
+
+/// Сырые (зашифрованные) секторы backend'а. Принимаются только запросы, выровненные по сектору.
+pub struct RawExport<B: BlockBackend>(pub B);
+
+impl<B: BlockBackend> RawExport<B> {
+    fn aligned(&self, offset: u64, len: usize) -> pv_core::Result<u64> {
+        let ss = self.0.sector_size() as u64;
+        if offset % ss != 0 || len as u64 % ss != 0 || offset + len as u64 > self.size() {
+            return Err(pv_core::Error::Invalid("unaligned or out-of-range request"));
+        }
+        Ok(offset / ss)
+    }
+}
+
+impl<B: BlockBackend> Export for RawExport<B> {
+    fn size(&self) -> u64 {
+        self.0.sector_count() * self.0.sector_size() as u64
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> pv_core::Result<()> {
+        let first = self.aligned(offset, buf.len())?;
+        let ss = self.0.sector_size();
+        for (i, chunk) in buf.chunks_mut(ss).enumerate() {
+            self.0.read_sector(first + i as u64, chunk)?;
+        }
+        Ok(())
+    }
+    fn write_at(&mut self, offset: u64, data: &[u8]) -> pv_core::Result<()> {
+        let first = self.aligned(offset, data.len())?;
+        self.0.write_sectors(first, data)
+    }
+    fn flush(&mut self) -> pv_core::Result<()> {
+        self.0.flush()
+    }
+}
 
 // --- Константы протокола NBD ---
 const NBDMAGIC: u64 = 0x4e42_444d_4147_4943; // "NBDMAGIC"
@@ -84,13 +147,13 @@ pub fn serve_stream<B: BlockBackend>(
 /// `wnbd-client map --export-name`. Так посторонний локальный процесс, успевший
 /// подключиться к порту раньше драйвера, не получит расшифрованные блоки.
 /// Возвращает `Ok(false)`, если клиент отвергнут (неверное имя) или прислал ABORT.
-pub fn serve_stream_named<B: BlockBackend>(
+pub fn serve_stream_named<E: Export>(
     mut stream: TcpStream,
-    volume: &mut EncryptedVolume<B>,
+    volume: &mut E,
     expected: Option<&str>,
 ) -> io::Result<bool> {
     stream.set_nodelay(true).ok();
-    if handshake(&mut stream, volume.total_bytes(), expected)? {
+    if handshake(&mut stream, volume.size(), expected)? {
         transmission(&mut stream, volume)?;
         return Ok(true);
     }
@@ -192,10 +255,7 @@ fn reply(s: &mut TcpStream, opt: u32, rep_type: u32, data: &[u8]) -> io::Result<
     s.flush()
 }
 
-fn transmission<B: BlockBackend>(
-    s: &mut TcpStream,
-    vol: &mut EncryptedVolume<B>,
-) -> io::Result<()> {
+fn transmission<E: Export>(s: &mut TcpStream, vol: &mut E) -> io::Result<()> {
     loop {
         // Начало запроса; чистое отключение клиента здесь — не ошибка.
         let mut m = [0u8; 4];
@@ -216,7 +276,7 @@ fn transmission<B: BlockBackend>(
         match cmd {
             CMD_READ => {
                 let mut buf = vec![0u8; length];
-                match vol.read_bytes(offset, &mut buf) {
+                match vol.read_at(offset, &mut buf) {
                     Ok(()) => {
                         simple_reply(s, 0, handle)?;
                         s.write_all(&buf)?;
@@ -231,7 +291,7 @@ fn transmission<B: BlockBackend>(
             CMD_WRITE => {
                 let mut buf = vec![0u8; length];
                 s.read_exact(&mut buf)?;
-                let mut ok = vol.write_bytes(offset, &buf).is_ok();
+                let mut ok = vol.write_at(offset, &buf).is_ok();
                 // FUA (бит 0 флагов): гарантировать долговечность именно этой записи.
                 if ok && flags & 1 != 0 {
                     ok = vol.flush().is_ok();
@@ -263,6 +323,144 @@ fn simple_reply(s: &mut TcpStream, error: u32, handle: u64) -> io::Result<()> {
     wr_u32(s, SIMPLE_REPLY_MAGIC)?;
     wr_u32(s, error)?;
     wr_u64(s, handle)
+}
+
+// --- Клиент ---
+
+/// NBD-клиент как [`BlockBackend`]: секторы читаются и пишутся по TCP.
+///
+/// Приложение открывает через него RAW-флешку, которую отдаёт помощник ([`RawExport`]):
+/// по сети идут только зашифрованные секторы, расшифровка — в `EncryptedVolume` приложения.
+pub struct NbdClient {
+    stream: Mutex<TcpStream>,
+    sector_size: usize,
+    sector_count: u64,
+}
+
+impl NbdClient {
+    /// Подключиться к экспорту `export` (одноразовый токен) и согласовать размер.
+    pub fn connect<A: ToSocketAddrs>(addr: A, export: &str, sector_size: usize) -> io::Result<Self> {
+        let mut s = TcpStream::connect(addr)?;
+        s.set_nodelay(true).ok();
+        if rd_u64(&mut s)? != NBDMAGIC || rd_u64(&mut s)? != IHAVEOPT {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "not an NBD server"));
+        }
+        let _hs_flags = rd_u16(&mut s)?;
+        wr_u32(&mut s, HS_FLAG_FIXED_NEWSTYLE as u32)?;
+        // OPT_GO: длина имени + имя + число info-запросов (0).
+        let name = export.as_bytes();
+        wr_u64(&mut s, IHAVEOPT)?;
+        wr_u32(&mut s, OPT_GO)?;
+        wr_u32(&mut s, (4 + name.len() + 2) as u32)?;
+        wr_u32(&mut s, name.len() as u32)?;
+        s.write_all(name)?;
+        wr_u16(&mut s, 0)?;
+        s.flush()?;
+        let mut size = None;
+        loop {
+            if rd_u64(&mut s)? != REP_MAGIC {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "bad reply magic"));
+            }
+            let _opt = rd_u32(&mut s)?;
+            let rep = rd_u32(&mut s)?;
+            let len = rd_u32(&mut s)? as usize;
+            let mut data = vec![0u8; len];
+            s.read_exact(&mut data)?;
+            match rep {
+                REP_INFO if len >= 10 && data[0..2] == NBD_INFO_EXPORT.to_be_bytes() => {
+                    size = Some(u64::from_be_bytes(data[2..10].try_into().unwrap_or_default()));
+                }
+                REP_ACK => break,
+                r if r & 0x8000_0000 != 0 => {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "export refused"));
+                }
+                _ => {}
+            }
+        }
+        let size = size.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no export size"))?;
+        if sector_size == 0 || size % sector_size as u64 != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "export size is not a multiple of the sector"));
+        }
+        Ok(Self { stream: Mutex::new(s), sector_size, sector_count: size / sector_size as u64 })
+    }
+
+    fn request(s: &mut TcpStream, cmd: u16, offset: u64, len: usize, data: Option<&[u8]>) -> io::Result<()> {
+        let mut head = Vec::with_capacity(28);
+        head.extend_from_slice(&REQUEST_MAGIC.to_be_bytes());
+        head.extend_from_slice(&0u16.to_be_bytes());
+        head.extend_from_slice(&cmd.to_be_bytes());
+        head.extend_from_slice(&1u64.to_be_bytes()); // запросы строго по одному — handle не нужен
+        head.extend_from_slice(&offset.to_be_bytes());
+        head.extend_from_slice(&(len as u32).to_be_bytes());
+        s.write_all(&head)?;
+        if let Some(d) = data {
+            s.write_all(d)?;
+        }
+        s.flush()?;
+        if rd_u32(s)? != SIMPLE_REPLY_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad reply magic"));
+        }
+        let err = rd_u32(s)?;
+        let _handle = rd_u64(s)?;
+        if err != 0 {
+            return Err(io::Error::other(format!("NBD error {err}")));
+        }
+        Ok(())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TcpStream> {
+        self.stream.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl BlockBackend for NbdClient {
+    fn sector_size(&self) -> usize {
+        self.sector_size
+    }
+    fn sector_count(&self) -> u64 {
+        self.sector_count
+    }
+    fn read_sector(&self, index: u64, buf: &mut [u8]) -> pv_core::Result<()> {
+        if buf.len() != self.sector_size || index >= self.sector_count {
+            return Err(pv_core::Error::Invalid("bad sector read"));
+        }
+        let mut s = self.lock();
+        Self::request(&mut s, CMD_READ, index * self.sector_size as u64, buf.len(), None)?;
+        s.read_exact(buf)?;
+        Ok(())
+    }
+    fn write_sector(&mut self, index: u64, buf: &[u8]) -> pv_core::Result<()> {
+        self.write_sectors(index, buf)
+    }
+    fn write_sectors(&mut self, first: u64, buf: &[u8]) -> pv_core::Result<()> {
+        let ss = self.sector_size;
+        if buf.len() % ss != 0 || first + (buf.len() / ss) as u64 > self.sector_count {
+            return Err(pv_core::Error::Invalid("bad sector write"));
+        }
+        let mut s = self.lock();
+        Self::request(&mut s, CMD_WRITE, first * ss as u64, buf.len(), Some(buf))?;
+        Ok(())
+    }
+    fn flush(&mut self) -> pv_core::Result<()> {
+        let mut s = self.lock();
+        Self::request(&mut s, CMD_FLUSH, 0, 0, None)?;
+        Ok(())
+    }
+}
+
+impl Drop for NbdClient {
+    fn drop(&mut self) {
+        // Вежливое отключение: сервер помощника завершится и освободит устройство.
+        let mut s = self.lock();
+        let mut head = Vec::with_capacity(28);
+        head.extend_from_slice(&REQUEST_MAGIC.to_be_bytes());
+        head.extend_from_slice(&0u16.to_be_bytes());
+        head.extend_from_slice(&CMD_DISC.to_be_bytes());
+        head.extend_from_slice(&[0u8; 20]);
+        let _ = s.write_all(&head);
+        let _ = s.flush();
+        let _ = s.shutdown(std::net::Shutdown::Both);
+    }
 }
 
 #[cfg(test)]
@@ -395,5 +593,37 @@ mod tests {
     #[test]
     fn nbd_roundtrip_opt_go() {
         run_rw(client_handshake_go);
+    }
+
+    /// Клиент поверх RawExport: секторы идут зашифрованными, том расшифровывается у клиента.
+    #[test]
+    fn client_over_raw_export() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let mut exp = RawExport(InMemoryBackend::new(4096, 64));
+            // Неверный токен отвергается, верный — обслуживается.
+            let (bad, _) = listener.accept().unwrap();
+            assert!(!serve_stream_named(bad, &mut exp, Some("secret")).unwrap());
+            let (good, _) = listener.accept().unwrap();
+            assert!(serve_stream_named(good, &mut exp, Some("secret")).unwrap());
+            exp.0
+        });
+        assert!(NbdClient::connect(addr, "wrong", 4096).is_err());
+        let client = NbdClient::connect(addr, "secret", 4096).unwrap();
+        assert_eq!(client.sector_count(), 64);
+        let mut vol = EncryptedVolume::new(client, &key(3)).unwrap();
+        let data = pattern(9000);
+        vol.write_bytes(4096 * 5 + 100, &data).unwrap();
+        vol.flush().unwrap();
+        let mut got = vec![0u8; data.len()];
+        vol.read_bytes(4096 * 5 + 100, &mut got).unwrap();
+        assert_eq!(got, data);
+        drop(vol); // DISC → сервер завершается
+        let raw = h.join().unwrap();
+        // На «устройстве» — шифртекст, а не открытый текст.
+        let mut sector = vec![0u8; 4096];
+        raw.read_sector(5, &mut sector).unwrap();
+        assert_ne!(&sector[100..200], &data[..100]);
     }
 }

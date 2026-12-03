@@ -47,6 +47,8 @@ struct ElevatedOp {
     kdf: String,
     read_only: bool,
     hard: bool,
+    /// Одноразовый токен экспорта для `raw-open` (генерирует приложение).
+    token: String,
 }
 
 /// Запись об активном подключении.
@@ -170,6 +172,7 @@ fn run_elevated(args_path: &str) -> Result<(), String> {
         "list" => Ok(serde_json::json!({ "drives": enumerate_drives() })),
         "create" => create_raw(&op).map(|_| serde_json::json!({})),
         "nbd-mount" => nbd_mount(&op).map(|letter| serde_json::json!({ "drive": letter })),
+        "raw-open" => raw_open(&op).map(|port| serde_json::json!({ "port": port })),
         "nbd-umount" => nbd_umount(&op.drive, op.hard).map(|_| serde_json::json!({})),
         "nbd-umount-all" => {
             let mut errs = Vec::new();
@@ -495,6 +498,64 @@ fn nbd_mount(op: &ElevatedOp) -> Result<String, String> {
         std::thread::sleep(Duration::from_millis(200));
     }
     Ok(format!("{letter}:"))
+}
+
+// ─── Доступ приложения к RAW-флешке ─────────────────────────────────────────────
+
+/// Запустить `pv-nbd-serve --raw`: он отдаёт приложению **зашифрованные** секторы флешки по
+/// 127.0.0.1 с одноразовым токеном. Пароль и ключи сюда не передаются — расшифровывает само
+/// приложение. Системный диск не отдаётся.
+fn raw_open(op: &ElevatedOp) -> Result<u16, String> {
+    let Some(idx) = op.device.strip_prefix(r"\\.\PhysicalDrive").and_then(|n| n.parse::<u32>().ok()) else {
+        return Err("not a physical drive".into());
+    };
+    #[cfg(windows)]
+    {
+        let system = system_disks();
+        if system.is_empty() || system.contains(&idx) {
+            return Err("This is the system disk".into());
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = idx;
+    if op.token.len() < 16 {
+        return Err("missing token".into());
+    }
+    if read_records().iter().any(|r| r.device.eq_ignore_ascii_case(&op.device)) {
+        return Err("This flash drive is mounted as a drive — unmount it first".into());
+    }
+    let serve_exe = std::env::current_exe().unwrap_or_default().with_file_name("pv-nbd-serve.exe");
+    if !serve_exe.exists() {
+        return Err(format!("pv-nbd-serve.exe not found at {}", serve_exe.display()));
+    }
+    let port = free_loopback_port()?;
+    let ready = state_dir().join(format!("raw-ready-{port}.tmp"));
+    let _ = std::fs::remove_file(&ready);
+    let mut serve = hidden_cmd(&serve_exe)
+        .args(["--raw", op.device.as_str(), &port.to_string(), &ready.to_string_lossy()])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("start pv-nbd-serve: {e}"))?;
+    {
+        use std::io::Write;
+        let mut stdin = serve.stdin.take().ok_or("no stdin")?;
+        let _ = writeln!(stdin, "{}", op.token);
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !ready.exists() {
+        if let Ok(Some(_)) = serve.try_wait() {
+            return Err("Cannot open the flash drive (is it plugged in and not in use?)".into());
+        }
+        if Instant::now() > deadline {
+            kill_pid(serve.id());
+            return Err("The flash drive server did not start in time".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = std::fs::remove_file(&ready);
+    Ok(port)
 }
 
 /// Подготовить разметку тома перед подключением.

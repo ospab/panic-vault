@@ -3141,6 +3141,7 @@ dependencies = [
  "getrandom 0.2.17",
  "pv-core",
  "pv-license",
+ "pv-nbd",
  "rfd 0.14.1",
  "serde",
  "serde_json",

@@ -31,6 +31,10 @@ pub(crate) enum AppBackend {
     File(FileBackend),
     #[cfg(windows)]
     Raw(RawBackend),
+    /// RAW-флешка через помощника: он отдаёт зашифрованные секторы по 127.0.0.1, а
+    /// расшифровка — здесь. Нужен, когда приложение запущено без прав администратора.
+    #[cfg(windows)]
+    Remote(pv_nbd::NbdClient),
 }
 
 impl BlockBackend for AppBackend {
@@ -39,6 +43,8 @@ impl BlockBackend for AppBackend {
             AppBackend::File(b) => b.sector_size(),
             #[cfg(windows)]
             AppBackend::Raw(b) => b.sector_size(),
+            #[cfg(windows)]
+            AppBackend::Remote(b) => b.sector_size(),
         }
     }
     fn sector_count(&self) -> u64 {
@@ -46,6 +52,8 @@ impl BlockBackend for AppBackend {
             AppBackend::File(b) => b.sector_count(),
             #[cfg(windows)]
             AppBackend::Raw(b) => b.sector_count(),
+            #[cfg(windows)]
+            AppBackend::Remote(b) => b.sector_count(),
         }
     }
     fn read_sector(&self, index: u64, buf: &mut [u8]) -> Result<(), pv_core::Error> {
@@ -53,6 +61,8 @@ impl BlockBackend for AppBackend {
             AppBackend::File(b) => b.read_sector(index, buf),
             #[cfg(windows)]
             AppBackend::Raw(b) => b.read_sector(index, buf),
+            #[cfg(windows)]
+            AppBackend::Remote(b) => b.read_sector(index, buf),
         }
     }
     fn write_sector(&mut self, index: u64, buf: &[u8]) -> Result<(), pv_core::Error> {
@@ -60,6 +70,8 @@ impl BlockBackend for AppBackend {
             AppBackend::File(b) => b.write_sector(index, buf),
             #[cfg(windows)]
             AppBackend::Raw(b) => b.write_sector(index, buf),
+            #[cfg(windows)]
+            AppBackend::Remote(b) => b.write_sector(index, buf),
         }
     }
     fn write_sectors(&mut self, first: u64, buf: &[u8]) -> Result<(), pv_core::Error> {
@@ -67,6 +79,8 @@ impl BlockBackend for AppBackend {
             AppBackend::File(b) => b.write_sectors(first, buf),
             #[cfg(windows)]
             AppBackend::Raw(b) => b.write_sectors(first, buf),
+            #[cfg(windows)]
+            AppBackend::Remote(b) => b.write_sectors(first, buf),
         }
     }
     fn flush(&mut self) -> Result<(), pv_core::Error> {
@@ -74,6 +88,8 @@ impl BlockBackend for AppBackend {
             AppBackend::File(b) => b.flush(),
             #[cfg(windows)]
             AppBackend::Raw(b) => b.flush(),
+            #[cfg(windows)]
+            AppBackend::Remote(b) => b.flush(),
         }
     }
 }
@@ -481,6 +497,19 @@ async fn create_vault(
     Ok(st)
 }
 
+/// Открыть RAW-флешку через помощника (см. [`AppBackend::Remote`]).
+#[cfg(windows)]
+fn open_raw_via_helper(device: &str, sector_size: usize) -> CmdResult<pv_nbd::NbdClient> {
+    if !helper::installed() {
+        return Err("Opening a flash drive needs the helper installed with the app".into());
+    }
+    let mut b = [0u8; 16];
+    getrandom::getrandom(&mut b).map_err(err)?;
+    let token: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    let port = helper::raw_open(device, &token)?;
+    pv_nbd::NbdClient::connect(("127.0.0.1", port), &token, sector_size).map_err(|e| format!("Cannot connect to the flash drive: {e}"))
+}
+
 #[tauri::command]
 async fn open_vault(
     app: tauri::AppHandle,
@@ -507,9 +536,10 @@ async fn open_vault(
     let backend = if is_raw_path(&vault_path) {
         #[cfg(windows)]
         {
-            AppBackend::Raw(RawBackend::open(&vault_path, header.sector_size as usize).map_err(|e| {
-                format!("Cannot open the device ({e}). Raw flash drives need administrator rights — mount them as a drive instead.")
-            })?)
+            match RawBackend::open(&vault_path, header.sector_size as usize) {
+                Ok(b) => AppBackend::Raw(b), // приложение запущено с правами администратора
+                Err(_) => AppBackend::Remote(open_raw_via_helper(&vault_path, header.sector_size as usize)?),
+            }
         }
         #[cfg(not(windows))]
         return Err("Raw devices are supported on Windows only".into());

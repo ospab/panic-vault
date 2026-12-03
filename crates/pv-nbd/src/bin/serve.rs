@@ -2,6 +2,10 @@
 //!
 //! Использование (вызывается хелпером автоматически):
 //!   pv-nbd-serve <vault|\\.\PhysicalDriveN> <header> <port> <ready_file> [keyfile]
+//!   pv-nbd-serve --raw <\\.\PhysicalDriveN> <port> <ready_file>   (токен в stdin)
+//!
+//! Режим `--raw` отдаёт зашифрованные секторы устройства как есть — для приложения, которое
+//! открывает RAW-флешку без прав администратора и расшифровывает её само. Ключей здесь нет.
 //!
 //! Пароль и одноразовый токен экспорта передаются **через stdin** (две строки), а не в
 //! аргументах: командная строка процесса видна любому пользователю системы. Токен
@@ -22,6 +26,13 @@ use pv_core::{open_volume, BlockBackend, EncryptedVolume, FileBackend, Header};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--raw") {
+        if let Err(e) = run_raw(&args) {
+            eprintln!("ERROR: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.len() < 5 {
         eprintln!("usage: pv-nbd-serve <vault> <header> <port> <ready_file> [keyfile]  (password on stdin)");
         std::process::exit(2);
@@ -105,4 +116,56 @@ fn serve_volume<B: BlockBackend>(
         }
     }
     Err("too many rejected connections".into())
+}
+
+/// `--raw <device> <port> <ready_file>`: отдать сырые секторы одному клиенту с верным токеном.
+fn run_raw(args: &[String]) -> Result<(), String> {
+    if args.len() < 5 {
+        return Err("usage: pv-nbd-serve --raw <device> <port> <ready_file>  (token on stdin)".into());
+    }
+    let device = &args[2];
+    let port: u16 = args[3].parse().map_err(|_| "bad port".to_string())?;
+    let mut token = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut token);
+    let token = token.trim().to_string();
+    if token.is_empty() {
+        return Err("no token on stdin".into());
+    }
+    if !device.starts_with(r"\\.\PhysicalDrive") {
+        return Err("not a physical drive".into());
+    }
+    #[cfg(windows)]
+    {
+        let backend = pv_core::RawBackend::open(device, pv_core::DEFAULT_SECTOR_SIZE).map_err(|e| format!("open device: {e}"))?;
+        let mut export = pv_nbd::RawExport(backend);
+        let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind 127.0.0.1:{port}: {e}"))?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        std::fs::write(&args[4], b"ready").map_err(|e| format!("write ready file: {e}"))?;
+        // Если приложение не подключилось за минуту — не держать устройство открытым.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    stream.set_nonblocking(false).map_err(|e| e.to_string())?;
+                    match pv_nbd::serve_stream_named(stream, &mut export, Some(&token)) {
+                        Ok(true) => return Ok(()),
+                        Ok(false) => {}
+                        Err(e) => return Err(format!("serve: {e}")),
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() > deadline {
+                        return Err("no client connected".into());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Err(e) => return Err(format!("accept: {e}")),
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = port;
+        Err("raw devices are supported on Windows only".into())
+    }
 }

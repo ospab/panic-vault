@@ -275,6 +275,13 @@ pub fn list_drives() -> Result<Vec<serde_json::Value>, String> {
     Ok(v["drives"].as_array().cloned().unwrap_or_default())
 }
 
+/// Попросить помощника отдать зашифрованные секторы флешки; возвращает порт на 127.0.0.1.
+#[cfg(windows)]
+pub fn raw_open(device: &str, token: &str) -> Result<u16, String> {
+    let v = imp::call(serde_json::json!({ "op": "raw-open", "device": device, "token": token }), std::time::Duration::from_secs(60), &mut |_| {})?;
+    v["port"].as_u64().map(|p| p as u16).ok_or_else(|| "The helper did not return a port".to_string())
+}
+
 #[cfg(windows)]
 pub fn create_raw(
     device: &str,

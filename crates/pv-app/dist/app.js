@@ -314,8 +314,8 @@ async function renderVaults() {
     } else if (isOpen) {
       btn(t("files.openDir"), "files", "primary", () => showView("files"));
     } else {
-      if (r.kind !== "flash") btn(t("recent.open"), "unlock", "primary", () => openUnlock(r, "app"));
-      if (INFO.platform === "windows") btn(t("recent.mount"), "drive", r.kind === "flash" ? "primary" : "", () => openUnlock(r, "drive"));
+      btn(t("recent.open"), "unlock", "primary", () => openUnlock(r, "app"));
+      if (INFO.platform === "windows") btn(t("recent.mount"), "drive", "", () => openUnlock(r, "drive"));
     }
     const rm = document.createElement("button");
     rm.className = "icon-btn";
@@ -346,14 +346,17 @@ $("act-import").addEventListener("click", openImport);
 async function openUnlock(prefill, mode) {
   const r = prefill || { kind: "file", vault: "", header: "", keyfile: "" };
   const win = INFO.platform === "windows";
-  const isFlash = r.kind === "flash";
+  let flash = win && r.kind === "flash";
+  let device = flash ? r.vault : "";
+  let devs = null;
   const body = document.createElement("div");
   body.style.display = "contents";
   body.innerHTML = `
-    ${win && !isFlash ? `<div class="tabs" id="u-tabs"><button data-m="app">${icon("files")}${t("open.inApp")}</button><button data-m="drive">${icon("drive")}${t("open.asDrive")}</button></div>` : ""}
-    ${isFlash
-      ? `<div class="field"><label>${t("open.flashDevice")}</label><select class="sel" id="u-vault"><option value="auto">${t("open.auto")}</option>${r.vault && r.vault !== "auto" ? `<option value="${esc(r.vault)}" selected>${esc(r.vault)}</option>` : ""}</select></div>`
-      : fieldPick("u-vault", t("open.vault"), { value: r.vault })}
+    ${win ? `<div class="tabs" id="u-tabs"><button data-m="app">${icon("files")}${t("open.inApp")}</button><button data-m="drive">${icon("drive")}${t("open.asDrive")}</button></div>
+      <label class="check-row"><label class="cb"><input type="checkbox" id="u-flash" ${flash ? "checked" : ""}><i></i></label>${t("open.isFlash")}</label>` : ""}
+    <div id="u-file-box" style="display:contents">${fieldPick("u-vault", t("open.vault"), { value: flash ? "" : r.vault })}</div>
+    <div class="field" id="u-dev-box" style="display:none"><label>${t("open.flashDevice")}<button class="btn ghost sm" type="button" id="u-refresh" style="height:22px">${icon("refresh")}${t("flash.refresh")}</button></label>
+      <div class="dev-list" id="u-devs"></div></div>
     ${fieldPick("u-header", t("open.header"), { value: r.header })}
     ${fieldPick("u-key", t("open.keyfile"), { optional: true, value: r.keyfile })}
     ${fieldPw("u-pw", t("open.password"))}
@@ -363,7 +366,8 @@ async function openUnlock(prefill, mode) {
     </div>`;
   let m = mode;
   const submit = async () => {
-    const vaultPath = $("u-vault").value, headerPath = $("u-header").value, keyfilePath = $("u-key").value, password = $("u-pw").value;
+    const vaultPath = flash ? device : $("u-vault").value, headerPath = $("u-header").value, keyfilePath = $("u-key").value, password = $("u-pw").value;
+    if (flash && (!device || (device === "auto" && m !== "drive"))) { toast(t("open.pickFlash"), "err"); return false; }
     if (m === "drive") {
       const letter = await call("mount_vault", { vaultPath, headerPath, keyfilePath, password, drive: $("u-letter").value, readOnly: $("u-ro").checked }, t("open.mountBusy")).catch(() => null);
       if (!letter) return false;
@@ -385,22 +389,62 @@ async function openUnlock(prefill, mode) {
     buttons: [{ label: t("common.cancel"), cls: "ghost" }, { label: mode === "drive" ? t("open.mountBtn") : t("open.btn"), cls: "primary", id: "u-go", onClick: submit }],
   });
   bindForm(md.body, { "u-vault": pickOpen(t("open.vault")), "u-header": pickOpen(t("open.header")), "u-key": pickOpen(t("open.keyfile")) });
-  if (!isFlash) {
-    $("u-vault").addEventListener("change", () => {
-      const v = $("u-vault").value;
-      if (!$("u-header").value && /\.pv$/i.test(v)) $("u-header").value = v.replace(/\.pv$/i, ".pvh");
-    });
-  }
+  $("u-vault").addEventListener("change", () => {
+    const v = $("u-vault").value;
+    if (!$("u-header").value && /\.pv$/i.test(v)) $("u-header").value = v.replace(/\.pv$/i, ".pvh");
+  });
   $("u-pw").addEventListener("keydown", (e) => { if (e.key === "Enter") $("u-go").click(); });
-  if (win) $("u-letter").innerHTML = await letterOptions();
+
+  /** Список устройств вместо поля файла. «Найти автоматически» — только для подключения диском. */
+  const renderDevs = () => {
+    const box = $("u-devs");
+    if (!box) return;
+    if (!devs) { box.innerHTML = `<div class="strength-text">${t("flash.reading")}</div>`; return; }
+    const items = (m === "drive" ? [{ path: "auto", label: t("open.auto"), auto: true }] : []).concat(devs);
+    if (device === "auto" && m !== "drive") device = "";
+    if (!device) {
+      const raw = devs.filter((d) => d.is_removable && d.fs_type === "RAW");
+      device = raw.length === 1 ? raw[0].path : m === "drive" ? "auto" : "";
+    }
+    box.innerHTML = items.length ? "" : `<div class="strength-text">${t("flash.none")}</div>`;
+    for (const d of items) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "dev" + (d.path === device ? " on" : "");
+      b.innerHTML = d.auto
+        ? `${icon("refresh")}<div><b>${esc(d.label)}</b><small>${esc(t("open.isFlash"))}</small></div>`
+        : `${icon("usb")}<div><b>${esc(d.label)}</b><small>${esc(d.path)} · ${fmtSize(d.size_bytes)} · ${esc(d.fs_type)}${d.is_removable ? "" : " · " + t("flash.fixed")}</small></div>`;
+      b.addEventListener("click", () => { device = d.path; box.querySelectorAll(".dev").forEach((x) => x.classList.toggle("on", x === b)); });
+      box.appendChild(b);
+    }
+  };
+  const loadDevs = async () => {
+    devs = null;
+    renderDevs();
+    devs = await call("list_usb_drives").catch(() => []);
+    renderDevs();
+  };
+  const setFlash = (on) => {
+    flash = on;
+    $("u-file-box").style.display = on ? "none" : "contents";
+    $("u-dev-box").style.display = on ? "" : "none";
+    if (on && !devs) loadDevs();
+  };
+  if (win) {
+    $("u-letter").innerHTML = await letterOptions();
+    $("u-flash").addEventListener("change", (e) => setFlash(e.target.checked));
+    $("u-refresh").addEventListener("click", loadDevs);
+  }
   const setMode = (x) => {
     m = x;
     md.body.querySelectorAll("#u-tabs button").forEach((b) => b.classList.toggle("on", b.dataset.m === x));
     $("u-drive-opts").hidden = x !== "drive";
     $("u-go").textContent = x === "drive" ? t("open.mountBtn") : t("open.btn");
+    if (flash && devs) renderDevs();
   };
   md.body.querySelectorAll("#u-tabs button").forEach((b) => b.addEventListener("click", () => setMode(b.dataset.m)));
-  setMode(isFlash ? "drive" : mode);
+  setMode(mode);
+  setFlash(flash);
   if (r.vault && r.header) setTimeout(() => $("u-pw").focus(), 40);
 }
 
@@ -501,7 +545,7 @@ async function openFlash() {
         S = await invoke("get_settings");
         toast(t("flash.done"));
         renderVaults();
-        setTimeout(() => openUnlock({ kind: "flash", vault: selected, header, keyfile: key }, "drive"), 100);
+        setTimeout(() => openUnlock({ kind: "flash", vault: selected, header, keyfile: key }, "app"), 100);
       },
     }],
   });
