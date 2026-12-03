@@ -116,6 +116,13 @@ jobs:
       - name: Enable cdylib for the Android build
         run: sed -i 's/crate-type = \["rlib"\]/crate-type = ["staticlib", "cdylib", "rlib"]/' crates/pv-app/Cargo.toml
 
+      # Gradle-проект сгенерирован через `cargo tauri`; в CI стоит npm-версия CLI (`tauri`).
+      - name: Point Gradle at the npm Tauri CLI
+        run: |
+          F=crates/pv-app/gen/android/buildSrc/src/main/java/org/ospab/panicvault/kotlin/BuildTask.kt
+          sed -i 's/val executable = """cargo"""/val executable = """tauri"""/; s/listOf("tauri", "android", "android-studio-script")/listOf("android", "android-studio-script")/' "$F"
+          grep -n 'executable = \|android-studio-script' "$F"
+
       - name: Build APK
         working-directory: crates/pv-app
         run: tauri android build --apk --ci --target aarch64 --target armv7 --target x86_64
