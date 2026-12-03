@@ -98,6 +98,61 @@ fn attach_parent_console() {
 
 // ─── Выполнение запроса из op.json ──────────────────────────────────────────────
 
+// ─── Прогресс для GUI ───────────────────────────────────────────────────────────
+//
+// GUI ждёт результат, читая `progress.json` с тем же `id`: этап (ключ перевода), номер шага
+// и, где объём измерим, записанные байты. Пишется атомарно (tmp + rename) не чаще 10 раз/с.
+
+struct Prog {
+    id: String,
+    stage: String,
+    step: u32,
+    steps: u32,
+    done: u64,
+    total: u64,
+    last: Instant,
+}
+
+static PROG: std::sync::Mutex<Option<Prog>> = std::sync::Mutex::new(None);
+
+fn prog_begin(id: &str, steps: u32) {
+    *PROG.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some(Prog { id: id.into(), stage: String::new(), step: 0, steps, done: 0, total: 0, last: Instant::now() });
+}
+
+fn prog_write(p: &mut Prog) {
+    p.last = Instant::now();
+    let v = serde_json::json!({
+        "id": p.id, "stage": p.stage, "step": p.step, "steps": p.steps, "done": p.done, "total": p.total,
+    });
+    let path = state_dir().join("progress.json");
+    let tmp = path.with_extension("ptmp");
+    if std::fs::write(&tmp, serde_json::to_vec(&v).unwrap_or_default()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Следующий шаг операции.
+fn prog_stage(stage: &str) {
+    if let Some(p) = PROG.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        p.step = (p.step + 1).min(p.steps.max(1));
+        p.stage = stage.into();
+        p.done = 0;
+        p.total = 0;
+        prog_write(p);
+    }
+}
+
+fn prog_bytes(done: u64, total: u64) {
+    if let Some(p) = PROG.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        p.done = done;
+        p.total = total;
+        if p.last.elapsed() >= Duration::from_millis(100) || done >= total {
+            prog_write(p);
+        }
+    }
+}
+
 fn run_elevated(args_path: &str) -> Result<(), String> {
     if args_path.is_empty() {
         return Err("no op file path".into());
@@ -105,6 +160,11 @@ fn run_elevated(args_path: &str) -> Result<(), String> {
     let raw = std::fs::read(args_path).map_err(|e| format!("read op: {e}"))?;
     shred_file(args_path); // пароль не должен пережить одно чтение
     let op: ElevatedOp = serde_json::from_slice(&raw).map_err(|e| format!("bad op json: {e}"))?;
+    match op.op.as_str() {
+        "create" => prog_begin(&op.id, 4),
+        "nbd-mount" => prog_begin(&op.id, 5),
+        _ => {}
+    }
 
     let res: Result<serde_json::Value, String> = match op.op.as_str() {
         "list" => Ok(serde_json::json!({ "drives": enumerate_drives() })),
@@ -157,14 +217,18 @@ fn create_raw(op: &ElevatedOp) -> Result<(), String> {
             return Err("not a physical drive".into());
         }
         let keyfile = read_keyfile(&op.keyfile)?;
+        prog_stage("wipe");
         let backend = pv_core::RawBackend::init_device(&op.device, SECTOR_SIZE).map_err(|e| format!("init device: {e}"))?;
         let cred = match keyfile {
             Some(k) => Credential::with_keyfile(op.password.clone().into_bytes(), k),
             None => Credential::password_only(op.password.clone().into_bytes()),
         };
+        prog_stage("kdf");
         let (header_bytes, mut volume) =
             pv_core::create_volume(&[cred], KdfParams::by_name(&op.kdf), backend).map_err(|e| e.to_string())?;
-        vaultfs::format(&mut volume, "PANICVAULT").map_err(|e| e.to_string())?;
+        prog_stage("format");
+        vaultfs::format_with_progress(&mut volume, "PANICVAULT", &mut prog_bytes).map_err(|e| e.to_string())?;
+        prog_stage("header");
         std::fs::write(&op.header, &header_bytes).map_err(|e| format!("write header: {e}"))?;
         Ok(())
     }
@@ -321,6 +385,7 @@ fn nbd_mount(op: &ElevatedOp) -> Result<String, String> {
     let header_bytes = std::fs::read(&op.header).map_err(|e| format!("read header: {e}"))?;
     let header = Header::decode(&header_bytes).map_err(|e| format!("header: {e}"))?;
     let keyfile = read_keyfile(&op.keyfile)?;
+    prog_stage("kdf");
     let master = header
         .open(op.password.as_bytes(), keyfile.as_deref())
         .map_err(|_| "Wrong password, key file or header".to_string())?;
@@ -332,9 +397,11 @@ fn nbd_mount(op: &ElevatedOp) -> Result<String, String> {
     };
 
     // Проверить разметку; новый том разметить в FAT, старый формат — перенести.
+    prog_stage("check");
     prepare_layout(&device, &master, header.sector_size as usize)?;
     drop(master);
 
+    prog_stage("server");
     let port = free_loopback_port()?;
     let token = random_token();
     let ready = state_dir().join(format!("nbd-ready-{port}.tmp"));
@@ -378,6 +445,7 @@ fn nbd_mount(op: &ElevatedOp) -> Result<String, String> {
     }
     let _ = std::fs::remove_file(&ready);
 
+    prog_stage("attach");
     let mut map_args = vec!["map".to_string(), disk_id.clone(), "127.0.0.1".into(), "--port".into(), port.to_string(), "--export-name".into(), token];
     if op.read_only {
         map_args.push("--read-only".into());
@@ -411,6 +479,7 @@ fn nbd_mount(op: &ElevatedOp) -> Result<String, String> {
     };
 
     let disk_number = wait_disk_mapped(&disk_id, 20).map_err(cleanup)?;
+    prog_stage("letter");
     assign_letter(disk_number, &letter, op.read_only).map_err(cleanup)?;
 
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -428,7 +497,9 @@ fn prepare_layout(device: &str, master: &[u8], sector: usize) -> Result<(), Stri
     fn go<B: pv_core::BlockBackend>(mut vol: EncryptedVolume<B>) -> Result<(), String> {
         match vaultfs::detect_layout(&vol) {
             vaultfs::Layout::Fat | vaultfs::Layout::Ntfs => Ok(()),
-            vaultfs::Layout::Empty => vaultfs::format(&mut vol, "PANICVAULT").map_err(|e| e.to_string()),
+            vaultfs::Layout::Empty => {
+                vaultfs::format_with_progress(&mut vol, "PANICVAULT", &mut prog_bytes).map_err(|e| e.to_string())
+            }
             vaultfs::Layout::Legacy => vaultfs::migrate_legacy(&mut vol).map(|_| ()).map_err(|e| e.to_string()),
             vaultfs::Layout::Unknown => Err("The vault contains an unknown file system".into()),
         }

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use pv_core::vaultfs::VaultFs;
 use tauri::Manager;
 
+use crate::progress::{CountRead, Progress};
 use crate::{err, AppBackend, CmdResult};
 
 #[cfg(target_os = "android")]
@@ -185,7 +186,7 @@ pub fn write_any(app: &tauri::AppHandle, path: &str, data: &[u8]) -> CmdResult<(
 }
 
 /// Потоково скопировать файл (путь или URI) в `dest` — без загрузки целиком в память.
-pub fn copy_in(app: &tauri::AppHandle, src: &str, dest: &std::path::Path) -> CmdResult<()> {
+pub fn copy_in(app: &tauri::AppHandle, src: &str, dest: &std::path::Path, pr: &mut Progress) -> CmdResult<()> {
     if let Some(d) = dest.parent() {
         std::fs::create_dir_all(d).map_err(err)?;
     }
@@ -196,14 +197,14 @@ pub fn copy_in(app: &tauri::AppHandle, src: &str, dest: &std::path::Path) -> Cmd
             use tauri_plugin_fs::FsExt;
             let mut opts = tauri_plugin_fs::OpenOptions::new();
             opts.read(true);
-            let mut f = app.fs().open(uri_path(src)?, opts).map_err(err)?;
-            std::io::copy(&mut f, &mut out).map_err(err)?;
+            let f = app.fs().open(uri_path(src)?, opts).map_err(err)?;
+            std::io::copy(&mut CountRead { inner: f, progress: pr }, &mut out).map_err(err)?;
             return out.sync_all().map_err(err);
         }
     }
     let _ = app;
-    let mut f = std::fs::File::open(src).map_err(err)?;
-    std::io::copy(&mut f, &mut out).map_err(err)?;
+    let f = std::fs::File::open(src).map_err(err)?;
+    std::io::copy(&mut CountRead { inner: f, progress: pr }, &mut out).map_err(err)?;
     out.sync_all().map_err(err)
 }
 
@@ -216,12 +217,28 @@ pub fn shred(path: &str) -> CmdResult<()> {
     std::fs::remove_file(path).map_err(err)
 }
 
+/// Объём файла или (рекурсивно) папки ОС; для content:// URI — 0 (неизвестен заранее).
+pub fn source_size(src: &str) -> u64 {
+    if is_uri(src) {
+        return 0;
+    }
+    fn walk(p: &std::path::Path) -> u64 {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.is_dir() => std::fs::read_dir(p).map(|rd| rd.flatten().map(|e| walk(&e.path())).sum()).unwrap_or(0),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        }
+    }
+    walk(std::path::Path::new(src))
+}
+
 /// Добавить в каталог `dir` тома файл или (рекурсивно) папку ОС. Возвращает число файлов.
-pub fn add_source(app: &tauri::AppHandle, fs: &VaultFs<'_, AppBackend>, dir: &str, src: &str) -> CmdResult<usize> {
+pub fn add_source(app: &tauri::AppHandle, fs: &VaultFs<'_, AppBackend>, dir: &str, src: &str, pr: &mut Progress) -> CmdResult<usize> {
     if is_uri(src) {
         let data = read_any(app, src)?;
         let name = src.rsplit(['/', '%']).next().unwrap_or("file").to_string();
-        fs.write_file(&crate::join(dir, &name), &mut &data[..]).map_err(err)?;
+        pr.item(&name);
+        fs.write_file(&crate::join(dir, &name), &mut CountRead { inner: &data[..], progress: pr }).map_err(err)?;
         return Ok(1);
     }
     let p = PathBuf::from(src);
@@ -231,12 +248,13 @@ pub fn add_source(app: &tauri::AppHandle, fs: &VaultFs<'_, AppBackend>, dir: &st
         fs.mkdir_all(&target).map_err(err)?;
         let mut n = 0;
         for e in std::fs::read_dir(&p).map_err(err)?.flatten() {
-            n += add_source(app, fs, &target, &e.path().to_string_lossy())?;
+            n += add_source(app, fs, &target, &e.path().to_string_lossy(), pr)?;
         }
         Ok(n)
     } else {
-        let mut f = std::fs::File::open(&p).map_err(err)?;
-        fs.write_file(&target, &mut f).map_err(|e| format!("{name}: {e}"))?;
+        let f = std::fs::File::open(&p).map_err(err)?;
+        pr.item(&name);
+        fs.write_file(&target, &mut CountRead { inner: f, progress: pr }).map_err(|e| format!("{name}: {e}"))?;
         Ok(1)
     }
 }

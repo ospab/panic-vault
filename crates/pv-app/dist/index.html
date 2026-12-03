@@ -110,6 +110,7 @@
             </div>
           </div>
           <div class="vb-actions">
+            <button class="btn ghost sm" id="vb-props"><svg><use href="#i-gear"/></svg><span data-i18n="vprops.btn">Свойства</span></button>
             <button class="btn ghost sm win-only" id="vb-mount"><svg><use href="#i-drive"/></svg><span data-i18n="files.mount">Как диск</span></button>
             <button class="btn sm" id="vb-lock"><svg><use href="#i-lock"/></svg><span data-i18n="files.lock">Закрыть</span></button>
           </div>
@@ -345,7 +346,15 @@
   </div>
 </div>
 
-<div class="busy" id="busy" hidden><div class="spinner"></div><span id="busy-text"></span></div>
+<div class="busy" id="busy" hidden>
+  <div class="spinner" id="busy-spin"></div>
+  <span id="busy-text"></span>
+  <div class="prog" id="prog" hidden>
+    <div class="prog-head"><span id="prog-stage"></span><span id="prog-step"></span></div>
+    <div class="prog-bar"><div id="prog-fill"></div></div>
+    <div class="prog-foot"><span id="prog-item"></span><span id="prog-num"></span></div>
+  </div>
+</div>
 <div class="toasts" id="toasts"></div>
 <div class="panic-flash" id="panic-flash" hidden><svg><use href="#i-flame"/></svg><b data-i18n="panic.done">Паника выполнена</b><span id="panic-flash-text"></span></div>
 

@@ -196,6 +196,13 @@ impl BlockBackend for AppBackend {
             AppBackend::Raw(b) => b.write_sector(index, buf),
         }
     }
+    fn write_sectors(&mut self, first: u64, buf: &[u8]) -> Result<(), pv_core::Error> {
+        match self {
+            AppBackend::File(b) => b.write_sectors(first, buf),
+            #[cfg(windows)]
+            AppBackend::Raw(b) => b.write_sectors(first, buf),
+        }
+    }
 }
 
 struct Inner {

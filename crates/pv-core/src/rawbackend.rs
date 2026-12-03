@@ -129,6 +129,13 @@ impl BlockBackend for RawBackend {
             .ok_or(Error::Invalid("sector offset overflow"))?;
         write_all_at(&self.file, buf, offset)
     }
+    fn write_sectors(&mut self, first: u64, buf: &[u8]) -> Result<()> {
+        let n = (buf.len() / self.sector_size) as u64;
+        if buf.len() % self.sector_size != 0 || first.checked_add(n).map_or(true, |e| e > self.sector_count) {
+            return Err(Error::Invalid("sector range out of bounds"));
+        }
+        write_all_at(&self.file, buf, first * self.sector_size as u64)
+    }
     fn flush(&mut self) -> Result<()> {
         self.file.sync_all().map_err(Error::Io)
     }

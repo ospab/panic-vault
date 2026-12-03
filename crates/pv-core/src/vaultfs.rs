@@ -159,6 +159,21 @@ fn partition_bounds<B: BlockBackend>(vol: &EncryptedVolume<B>) -> Result<(u64, u
 
 /// Разметить том: MBR + один раздел + FAT. **Уничтожает содержимое тома.**
 pub fn format<B: BlockBackend>(vol: &mut EncryptedVolume<B>, label: &str) -> Result<()> {
+    format_with_progress(vol, label, &mut |_, _| {})
+}
+
+/// Как [`format`], но сообщает прогресс `(записано, всего)` в байтах.
+///
+/// `fatfs` пишет служебные структуры кусками по 512 байт; напрямую это дало бы на каждый
+/// 4-КиБ сектор тома по восемь циклов «прочитать — расшифровать — зашифровать — записать»,
+/// и на флешке с write-through разметка тянулась бы минутами. Поэтому разметка сначала
+/// собирается в памяти (только изменённые секторы), затем пишется на носитель один раз,
+/// подряд идущими блоками до 1 МиБ. Прогресс — доля реально записанных на носитель байтов.
+pub fn format_with_progress<B: BlockBackend>(
+    vol: &mut EncryptedVolume<B>,
+    label: &str,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
     let total = vol.total_bytes();
     if total < MIN_FS_BYTES {
         return Err(msg(format!("volume too small: need at least {} MiB", MIN_FS_BYTES >> 20)));
@@ -166,27 +181,26 @@ pub fn format<B: BlockBackend>(vol: &mut EncryptedVolume<B>, label: &str) -> Res
     // Длина раздела кратна 4 КиБ, чтобы кластеры ложились на сектора тома.
     let part_len = (total - PART_START) / 4096 * 4096;
 
-    // Чистим первый мегабайт (старый MBR / PVSTORE / следы NTFS).
-    vol.write_bytes(0, &vec![0u8; PART_START as usize])?;
-
     let mut lab = [b' '; 11];
     for (i, c) in label.bytes().filter(u8::is_ascii_graphic).take(11).enumerate() {
         lab[i] = c.to_ascii_uppercase();
     }
     let mut serial = [0u8; 4];
     crate::random::fill_random(&mut serial)?;
-    {
-        let io = PartIo::new(vol, PART_START, part_len);
-        let opts = fatfs::FormatVolumeOptions::new()
-            .volume_label(lab)
-            .volume_id(u32::from_le_bytes(serial));
-        fatfs::format_volume(io, opts).map_err(io_err)?;
-    }
-    // Тип раздела берём из того, что реально выбрал fatfs.
+
+    let mut cache = SectorCache::new(vol);
+    // Первый мегабайт — нули (старый MBR / PVSTORE / следы NTFS), раздел — FAT.
+    cache.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    cache.write_all(&vec![0u8; PART_START as usize]).map_err(io_err)?;
     let fat_type = {
-        let io = PartIo::new(vol, PART_START, part_len);
-        let fs = fatfs::FileSystem::new(io, fatfs::FsOptions::new()).map_err(io_err)?;
-        fs.fat_type()
+        let mut part = Window { inner: &mut cache, start: PART_START, len: part_len, pos: 0 };
+        let opts = fatfs::FormatVolumeOptions::new().volume_label(lab).volume_id(u32::from_le_bytes(serial));
+        fatfs::format_volume(&mut part, opts).map_err(io_err)?;
+        part.pos = 0;
+        let fs = fatfs::FileSystem::new(&mut part, fatfs::FsOptions::new()).map_err(io_err)?;
+        let t = fs.fat_type();
+        drop(fs);
+        t
     };
     let ptype: u8 = match fat_type {
         fatfs::FatType::Fat12 => 0x01,
@@ -205,9 +219,178 @@ pub fn format<B: BlockBackend>(vol: &mut EncryptedVolume<B>, label: &str) -> Res
     e[12..16].copy_from_slice(&((part_len / LBA) as u32).to_le_bytes());
     mbr[510] = 0x55;
     mbr[511] = 0xAA;
-    vol.write_bytes(0, &mbr)?;
+    cache.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    cache.write_all(&mbr).map_err(io_err)?;
+
+    cache.commit(progress)?;
     vol.flush()?;
     Ok(())
+}
+
+/// Кэш изменённых секторов тома (плейнтекст) для пакетной записи.
+struct SectorCache<'a, B: BlockBackend> {
+    vol: &'a mut EncryptedVolume<B>,
+    dirty: std::collections::BTreeMap<u64, Vec<u8>>,
+    pos: u64,
+}
+
+impl<'a, B: BlockBackend> SectorCache<'a, B> {
+    fn new(vol: &'a mut EncryptedVolume<B>) -> Self {
+        SectorCache { vol, dirty: Default::default(), pos: 0 }
+    }
+
+    fn ss(&self) -> u64 {
+        self.vol.sector_size() as u64
+    }
+
+    /// Сектор для изменения: из кэша, иначе прочитанный с тома.
+    fn sector_mut(&mut self, idx: u64) -> io::Result<&mut Vec<u8>> {
+        if !self.dirty.contains_key(&idx) {
+            let mut buf = vec![0u8; self.ss() as usize];
+            self.vol.read_plain_sector(idx, &mut buf).map_err(to_io)?;
+            self.dirty.insert(idx, buf);
+        }
+        Ok(self.dirty.get_mut(&idx).expect("inserted above"))
+    }
+
+    /// Записать накопленное подряд идущими блоками до 1 МиБ.
+    fn commit(self, progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+        let ss = self.ss();
+        let total = self.dirty.len() as u64 * ss;
+        let max_run = ((1 << 20) / ss).max(1);
+        let mut done = 0u64;
+        progress(0, total);
+        let mut run: Vec<u8> = Vec::new();
+        let mut first = 0u64;
+        let mut next = 0u64;
+        for (idx, data) in self.dirty {
+            if !run.is_empty() && (idx != next || run.len() as u64 / ss >= max_run) {
+                self.vol.write_plain_sectors(first, &run)?;
+                done += run.len() as u64;
+                progress(done, total);
+                run.clear();
+            }
+            if run.is_empty() {
+                first = idx;
+            }
+            run.extend_from_slice(&data);
+            next = idx + 1;
+        }
+        if !run.is_empty() {
+            self.vol.write_plain_sectors(first, &run)?;
+            done += run.len() as u64;
+        }
+        progress(done, total);
+        Ok(())
+    }
+}
+
+fn to_io(e: Error) -> io::Error {
+    io::Error::new(io::ErrorKind::Other, e.to_string())
+}
+
+impl<B: BlockBackend> Read for SectorCache<'_, B> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let (ss, total) = (self.ss(), self.vol.total_bytes());
+        if self.pos >= total {
+            return Ok(0);
+        }
+        let idx = self.pos / ss;
+        let within = (self.pos % ss) as usize;
+        let n = buf.len().min(ss as usize - within).min((total - self.pos) as usize);
+        match self.dirty.get(&idx) {
+            Some(s) => buf[..n].copy_from_slice(&s[within..within + n]),
+            None => {
+                let mut s = vec![0u8; ss as usize];
+                self.vol.read_plain_sector(idx, &mut s).map_err(to_io)?;
+                buf[..n].copy_from_slice(&s[within..within + n]);
+            }
+        }
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<B: BlockBackend> Write for SectorCache<'_, B> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let (ss, total) = (self.ss(), self.vol.total_bytes());
+        if self.pos >= total {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "end of volume"));
+        }
+        let idx = self.pos / ss;
+        let within = (self.pos % ss) as usize;
+        let n = buf.len().min(ss as usize - within).min((total - self.pos) as usize);
+        if within == 0 && n == ss as usize {
+            self.dirty.insert(idx, buf[..n].to_vec()); // целый сектор — без чтения
+        } else {
+            self.sector_mut(idx)?[within..within + n].copy_from_slice(&buf[..n]);
+        }
+        self.pos += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<B: BlockBackend> Seek for SectorCache<'_, B> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.pos = seek_to(pos, self.pos, self.vol.total_bytes())?;
+        Ok(self.pos)
+    }
+}
+
+/// Окно `[start, start+len)` в потоке — раздел внутри тома.
+struct Window<'w, T> {
+    inner: &'w mut T,
+    start: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl<T: Read + Seek> Read for Window<'_, T> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.len.saturating_sub(self.pos).min(buf.len() as u64) as usize;
+        self.inner.seek(SeekFrom::Start(self.start + self.pos))?;
+        let n = self.inner.read(&mut buf[..n])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl<T: Write + Seek> Write for Window<'_, T> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.pos >= self.len {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "end of partition"));
+        }
+        let n = (self.len - self.pos).min(buf.len() as u64) as usize;
+        self.inner.seek(SeekFrom::Start(self.start + self.pos))?;
+        let n = self.inner.write(&buf[..n])?;
+        self.pos += n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl<T> Seek for Window<'_, T> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.pos = seek_to(pos, self.pos, self.len)?;
+        Ok(self.pos)
+    }
+}
+
+fn seek_to(pos: SeekFrom, cur: u64, len: u64) -> io::Result<u64> {
+    let p = match pos {
+        SeekFrom::Start(p) => p as i128,
+        SeekFrom::End(d) => len as i128 + d as i128,
+        SeekFrom::Current(d) => cur as i128 + d as i128,
+    };
+    if p < 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative seek"));
+    }
+    Ok(p as u64)
 }
 
 /// Элемент каталога.
@@ -331,6 +514,13 @@ impl<'a, B: BlockBackend> VaultFs<'a, B> {
         }
         f.flush().map_err(io_err)?;
         Ok(total)
+    }
+
+    /// Дать `f` поток чтения файла тома (например, чтобы переписать его в другой том без
+    /// загрузки целиком в память).
+    pub fn with_reader<T>(&self, path: &str, f: impl FnOnce(&mut dyn Read) -> Result<T>) -> Result<T> {
+        let mut file = self.fs.root_dir().open_file(&norm(path)).map_err(io_err)?;
+        f(&mut file)
     }
 
     pub fn read_file(&self, path: &str, dst: &mut dyn Write) -> Result<u64> {
@@ -518,6 +708,100 @@ mod tests {
         format(&mut v, "x").unwrap();
         let fs = VaultFs::open(&mut v).unwrap();
         assert!(fs.write_file("a?b", &mut &b""[..]).is_err());
+    }
+
+    #[test]
+    fn format_progress_counts_real_writes() {
+        struct Counting(InMemoryBackend, u64, u64);
+        impl BlockBackend for Counting {
+            fn sector_size(&self) -> usize { self.0.sector_size() }
+            fn sector_count(&self) -> u64 { self.0.sector_count() }
+            fn read_sector(&self, i: u64, b: &mut [u8]) -> crate::Result<()> { self.0.read_sector(i, b) }
+            fn write_sector(&mut self, i: u64, b: &[u8]) -> crate::Result<()> { self.1 += 1; self.0.write_sector(i, b) }
+            fn write_sectors(&mut self, f: u64, b: &[u8]) -> crate::Result<()> { self.2 += 1; self.0.write_sectors(f, b) }
+        }
+        let mut v = EncryptedVolume::new(Counting(InMemoryBackend::new(4096, 64 * 256), 0, 0), &[7u8; 64]).unwrap();
+        let mut seen: Vec<(u64, u64)> = Vec::new();
+        format_with_progress(&mut v, "p", &mut |d, t| {
+            assert!(d <= t, "progress stays within total");
+            assert!(seen.last().map_or(true, |l| d >= l.0), "progress only grows");
+            seen.push((d, t));
+        })
+        .unwrap();
+        let (d, t) = *seen.last().unwrap();
+        assert_eq!(d, t);
+        // Посекторных записей нет — только пакетные.
+        assert_eq!(v.backend().1, 0);
+        let batches = v.backend().2;
+        assert!(batches > 0 && batches < 64, "writes are batched: {batches}");
+        assert_eq!(t % 4096, 0);
+        assert_eq!(detect_layout(&v), Layout::Fat);
+        let fs = VaultFs::open(&mut v).unwrap();
+        fs.write_file("a.txt", &mut &b"ok"[..]).unwrap();
+        let mut out = Vec::new();
+        fs.read_file("a.txt", &mut out).unwrap();
+        assert_eq!(out, b"ok");
+    }
+
+    /// То же, что делает «изменение размера» в приложении: новый том с тем же ключом,
+    /// разметка, потоковое копирование всех файлов и папок.
+    #[test]
+    fn copy_into_resized_volume() {
+        let mut small = vol(32);
+        format(&mut small, "a").unwrap();
+        let big = vec![9u8; 3_000_000];
+        {
+            let fs = VaultFs::open(&mut small).unwrap();
+            fs.mkdir_all("Папка/вложенная").unwrap();
+            fs.write_file("Папка/вложенная/big.bin", &mut &big[..]).unwrap();
+            fs.write_file("readme.txt", &mut &b"hi"[..]).unwrap();
+            fs.close().unwrap();
+        }
+        let mut bigger = vol(96);
+        format(&mut bigger, "a").unwrap();
+        {
+            let src = VaultFs::open(&mut small).unwrap();
+            let dst = VaultFs::open(&mut bigger).unwrap();
+            for (rel, _) in src.walk("").unwrap() {
+                if let Some(d) = rel.strip_suffix('/') {
+                    dst.mkdir_all(d).unwrap();
+                } else {
+                    src.with_reader(&rel, |r| dst.write_file(&rel, r)).unwrap();
+                }
+            }
+            dst.close().unwrap();
+            src.close().unwrap();
+        }
+        let fs = VaultFs::open(&mut bigger).unwrap();
+        let mut out = Vec::new();
+        fs.read_file("Папка/вложенная/big.bin", &mut out).unwrap();
+        assert_eq!(out, big);
+        assert!(fs.stats().unwrap().total_bytes > 90 * 1024 * 1024);
+    }
+
+    /// Замер форматирования большого тома: `cargo test -p pv-core --release -- --ignored bench_format --nocapture`.
+    #[test]
+    #[ignore]
+    fn bench_format() {
+        struct Counting(crate::FileBackend, std::cell::Cell<u64>, u64);
+        impl BlockBackend for Counting {
+            fn sector_size(&self) -> usize { self.0.sector_size() }
+            fn sector_count(&self) -> u64 { self.0.sector_count() }
+            fn read_sector(&self, i: u64, b: &mut [u8]) -> crate::Result<()> { self.1.set(self.1.get() + 1); self.0.read_sector(i, b) }
+            fn write_sector(&mut self, i: u64, b: &[u8]) -> crate::Result<()> { self.2 += 1; self.0.write_sector(i, b) }
+            fn write_sectors(&mut self, f: u64, b: &[u8]) -> crate::Result<()> { self.2 += (b.len() / 4096) as u64; self.0.write_sectors(f, b) }
+            fn flush(&mut self) -> crate::Result<()> { self.0.flush() }
+        }
+        let gb: u64 = std::env::var("PV_BENCH_GB").ok().and_then(|s| s.parse().ok()).unwrap_or(8);
+        let path = std::env::temp_dir().join("pv-bench-format.bin");
+        let be = crate::FileBackend::create(&path, 4096, gb * 262_144).unwrap();
+        let mut v = EncryptedVolume::new(Counting(be, Default::default(), 0), &[7u8; 64]).unwrap();
+        let t = std::time::Instant::now();
+        format(&mut v, "bench").unwrap();
+        let b = v.backend();
+        println!("format {gb} GiB: {:?}, sector reads {}, writes {} ({} MiB)", t.elapsed(), b.1.get(), b.2, b.2 * 4096 >> 20);
+        drop(v);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

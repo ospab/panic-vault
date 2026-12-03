@@ -59,6 +59,12 @@ function fmtTime(sec) {
 }
 
 const baseName = (p) => String(p || "").split(/[\\/]/).pop();
+/** Имя хранилища для показа: заданное пользователем, иначе имя файла без «.pv». */
+const vaultName = (path) =>
+  (S?.recent || []).find((r) => r.vault === path)?.name || baseName(path).replace(/\.pv$/i, "") || path;
+/** Том во внутренней памяти приложения (Android) — полный путь пользователю ни о чём не говорит. */
+const isLocalPath = (p) => INFO?.platform === "android" && /[\\/]vaults[\\/][^\\/]+\.pvh?$/i.test(String(p || ""));
+const shownPath = (p) => (isLocalPath(p) ? t("vprops.internal") : p);
 
 // ─── Уведомления, занятость ─────────────────────────────────────────────────────
 
@@ -74,6 +80,31 @@ function toast(msg, kind = "ok") {
 function busy(on, text = "") {
   $("busy").hidden = !on;
   $("busy-text").textContent = text;
+  if (!on || text) { $("prog").hidden = true; $("busy-spin").hidden = false; }
+}
+
+// Прогресс долгих операций (событие `progress` от бэкенда). Полоса заполняется только по
+// реальным данным: записанным байтам или номеру шага; шаг без измеримого объёма (Argon2id)
+// показывается бегущей полосой без процентов.
+function showProgress(p) {
+  if ($("busy").hidden || !p || !p.stage) return;
+  $("prog").hidden = false;
+  $("busy-spin").hidden = true;
+  $("busy-text").textContent = "";
+  $("prog-stage").textContent = t("progress." + p.stage);
+  $("prog-step").textContent = p.steps > 1 ? t("progress.step", p.step, p.steps) : "";
+  const fill = $("prog-fill");
+  let frac = null;
+  if (p.total > 0) frac = Math.min(1, p.done / p.total);
+  if (p.steps > 1) frac = ((p.step - 1) + (frac ?? 0)) / p.steps;
+  const bytes = p.total > 0;
+  fill.classList.toggle("indet", frac === null);
+  if (frac !== null) fill.style.width = `${Math.max(2, frac * 100).toFixed(1)}%`;
+  else fill.style.width = "";
+  $("prog-num").textContent = bytes
+    ? `${t("progress.of", fmtSize(Math.min(p.done, p.total)), fmtSize(p.total))} · ${Math.floor(Math.min(1, p.done / p.total) * 100)}%`
+    : p.done > 0 ? fmtSize(p.done) : "";
+  $("prog-item").textContent = p.item ? baseName(p.item) : "";
 }
 
 /** Вызвать команду с индикатором и показом ошибки. Возвращает результат или бросает. */
@@ -265,8 +296,8 @@ async function renderVaults() {
     const kindIco = r.kind === "flash" ? "usb" : "vault";
     el.innerHTML = `
       <div class="vi-ico ${r.kind === "flash" ? "flash" : ""} ${mounted || isOpen ? "on" : ""}">${icon(isOpen ? "unlock" : kindIco)}</div>
-      <div class="vi-main"><b>${esc(r.name || baseName(r.vault))}${mounted ? `<span class="vi-tag">${esc(mounted.letter)}:</span>` : ""}${isOpen ? `<span class="vi-tag">${t("open.tag")}</span>` : ""}</b>
-        <small>${esc(r.vault === "auto" ? t("open.auto") : r.vault)}${r.size ? " · " + fmtSize(r.size) : ""}${r.used ? " · " + fmtTime(r.used) : ""}</small></div>
+      <div class="vi-main"><b>${esc(r.name || vaultName(r.vault))}${mounted ? `<span class="vi-tag">${esc(mounted.letter)}:</span>` : ""}${isOpen ? `<span class="vi-tag">${t("open.tag")}</span>` : ""}</b>
+        <small>${esc(r.vault === "auto" ? t("open.auto") : shownPath(r.vault))}${r.size ? " · " + fmtSize(r.size) : ""}${r.used ? " · " + fmtTime(r.used) : ""}</small></div>
       <div class="vi-actions"></div>`;
     const act = el.querySelector(".vi-actions");
     const btn = (label, ic, cls, fn) => {
@@ -534,8 +565,8 @@ async function refreshFiles() {
   $("files-locked").hidden = STATUS.open;
   $("files-open").hidden = !STATUS.open;
   if (!STATUS.open) { closePreview(); return; }
-  $("vb-name").textContent = baseName(STATUS.vault_path) || STATUS.vault_path;
-  $("vb-name").title = STATUS.vault_path;
+  $("vb-name").textContent = vaultName(STATUS.vault_path);
+  $("vb-name").title = shownPath(STATUS.vault_path);
   const used = STATUS.total_bytes - STATUS.free_bytes;
   $("vb-usage").style.width = STATUS.total_bytes ? `${Math.max(1, (used / STATUS.total_bytes) * 100)}%` : "0";
   $("vb-usage-text").textContent = STATUS.total_bytes ? t("files.free", fmtSize(STATUS.free_bytes), fmtSize(STATUS.total_bytes)) : fmtSize(STATUS.container_bytes);
@@ -786,6 +817,68 @@ $("vb-mount").addEventListener("click", async () => {
   const r = (S.recent || []).find((x) => x.vault === STATUS.vault_path) || { kind: "file", vault: STATUS.vault_path, header: STATUS.header_path, keyfile: STATUS.keyfile_path };
   openUnlock(r, "drive");
 });
+// Свойства открытого хранилища: имя, сведения, размер, пароль, копия заголовка.
+$("vb-props").addEventListener("click", () => {
+  const st = STATUS;
+  const flash = st.vault_path.startsWith("\\\\.\\") || st.vault_path === "auto";
+  const inList = (S.recent || []).some((r) => r.vault === st.vault_path);
+  const used = Math.max(0, st.total_bytes - st.free_bytes);
+  const MiB = 1024 * 1024;
+  const curMb = Math.round(st.container_bytes / MiB);
+  const minMb = Math.max(16, Math.ceil((used * 1.05) / MiB) + 8);
+  const body = document.createElement("div");
+  body.style.display = "contents";
+  body.innerHTML = `
+    <div class="field"><label>${t("vprops.name")}</label><input class="inp" id="vp-name" maxlength="40" value="${esc(vaultName(st.vault_path))}" ${inList ? "" : "disabled"}></div>
+    <table class="info">
+      <tr><th>${t("vprops.container")}</th><td><code>${esc(shownPath(st.vault_path))}</code></td></tr>
+      <tr><th>${t("vprops.header")}</th><td><code>${esc(shownPath(st.header_path))}</code></td></tr>
+      <tr><th>${t("vprops.size")}</th><td>${fmtSize(st.container_bytes)}</td></tr>
+      <tr><th>${t("vprops.used")}</th><td>${t("progress.of", fmtSize(used), fmtSize(st.total_bytes))}</td></tr>
+    </table>
+    ${flash ? `<p class="hint">${t("vprops.flashFixed")}</p>` : `
+    <div class="section-title">${t("vprops.resize")}</div>
+    <div class="two">
+      <div class="field"><label>${t("vprops.newSize")}<small>${t("vprops.min", minMb)}</small></label>
+        <input class="inp" id="vp-size" type="number" min="${minMb}" step="64" value="${curMb}"></div>
+      ${fieldPw("vp-pw", t("open.password"))}
+    </div>
+    <p class="hint" style="margin-top:6px">${t("vprops.resize.d")}</p>
+    <div class="actions"><button class="btn sm primary" id="vp-resize" type="button">${t("vprops.resizeBtn")}</button></div>`}
+    <div class="section-title">${t("vprops.keys")}</div>
+    <div class="actions">
+      <button class="btn sm" id="vp-chpw" type="button">${t("chpw.title")}</button>
+      <button class="btn sm" id="vp-backup" type="button">${t("backup.title")}</button>
+    </div>`;
+  const md = openModal({
+    title: t("vprops.title"), body, wide: true,
+    buttons: [{ label: t("common.close"), cls: "ghost" }, {
+      label: t("common.save"), cls: "primary", onClick: async () => {
+        const name = $("vp-name").value.trim();
+        if (!inList || !name || name === vaultName(st.vault_path)) return true;
+        const s = await call("rename_vault", { vault: st.vault_path, name }).catch(() => null);
+        if (!s) return false;
+        S = s; refreshFiles(); renderVaults();
+        return true;
+      },
+    }],
+  });
+  bindForm(md.body, {});
+  md.body.querySelector("#vp-chpw").addEventListener("click", () => { modalClose && modalClose(); $("btn-chpw").click(); });
+  md.body.querySelector("#vp-backup").addEventListener("click", () => { modalClose && modalClose(); $("btn-backup").click(); });
+  md.body.querySelector("#vp-resize")?.addEventListener("click", async () => {
+    const mb = Math.floor(Number($("vp-size").value));
+    if (!mb || mb < minMb) { toast(t("vprops.tooSmall", minMb), "err"); return; }
+    if (mb === curMb) { toast(t("vprops.same")); return; }
+    if (!$("vp-pw").value) { toast(t("vprops.needPw"), "err"); $("vp-pw").focus(); return; }
+    const pw = $("vp-pw").value;
+    modalClose && modalClose();
+    const r = await call("resize_vault", { password: pw, sizeMb: mb }, t("vprops.resizing")).catch(() => null);
+    if (r) { STATUS = r; toast(t("vprops.resized", fmtSize(r.container_bytes))); }
+    refreshFiles();
+  });
+});
+
 $("legacy-migrate").addEventListener("click", async () => {
   const n = await call("migrate_vault", {}, t("files.migrating")).catch(() => null);
   if (n != null) toast(t("files.migrated", n));
@@ -827,7 +920,7 @@ async function refreshDrives() {
   for (const m of MOUNTS) {
     const c = document.createElement("div");
     c.className = "drive-card";
-    const name = (S.recent || []).find((r) => r.vault.toLowerCase() === m.device.toLowerCase())?.name || baseName(m.device);
+    const name = (S.recent || []).find((r) => r.vault.toLowerCase() === m.device.toLowerCase())?.name || vaultName(m.device);
     c.innerHTML = `<div class="dc-top"><div class="dc-letter ${m.alive ? "" : "dead"}">${esc(m.letter)}:</div>
       <div class="dc-main"><b>${esc(name)}</b><small>${esc(m.device)}</small>
       <small>${t("drives.since", fmtTime(m.since))}${m.read_only ? " · " + t("drives.ro") : ""}${m.alive ? "" : " · " + t("drives.stale")}</small></div></div>
@@ -1076,6 +1169,7 @@ $("panic-btn").addEventListener("click", async () => {
   if (await confirmModal(t("panic.title"), burn ? t("panic.burnText") : t("panic.lockText"), t("panic.go"), true)) doPanic();
 });
 
+listen("progress", (e) => showProgress(e.payload));
 listen("panic-started", () => { modalClose && modalClose(); panicFlash(""); });
 listen("panic-done", (e) => afterPanic(e.payload));
 

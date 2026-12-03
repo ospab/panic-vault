@@ -16,6 +16,19 @@ pub trait BlockBackend {
     fn read_sector(&self, index: u64, buf: &mut [u8]) -> Result<()>;
     /// Записать сектор `index` из `buf` (длина `buf` == размеру сектора).
     fn write_sector(&mut self, index: u64, buf: &[u8]) -> Result<()>;
+    /// Записать подряд несколько секторов, начиная с `first` (длина `buf` кратна сектору).
+    /// Файловый и «сырой» backend'ы делают это одной операцией — на флешке с write-through
+    /// это в десятки раз быстрее, чем по сектору.
+    fn write_sectors(&mut self, first: u64, buf: &[u8]) -> Result<()> {
+        let ss = self.sector_size();
+        if buf.len() % ss != 0 {
+            return Err(Error::Invalid("buffer must be a multiple of sector size"));
+        }
+        for (i, chunk) in buf.chunks(ss).enumerate() {
+            self.write_sector(first + i as u64, chunk)?;
+        }
+        Ok(())
+    }
     /// Сбросить незаписанные данные на носитель. Вызывается по NBD FLUSH/FUA, чтобы журнал
     /// вышестоящей ФС (NTFS) был долговечен и переживал крах/панику. По умолчанию — no-op.
     fn flush(&mut self) -> Result<()> {
@@ -119,6 +132,20 @@ impl<B: BlockBackend> EncryptedVolume<B> {
         self.cipher.encrypt_sector(index, &mut tmp)?;
         self.backend.write_sector(index, &tmp)?;
         Ok(())
+    }
+
+    /// Зашифровать и записать подряд идущие секторы `[first, first + data.len()/ss)` одной
+    /// операцией backend'а.
+    pub fn write_plain_sectors(&mut self, first: u64, data: &[u8]) -> Result<()> {
+        let ss = self.sector_size();
+        if data.len() % ss != 0 {
+            return Err(Error::Invalid("buffer must be a multiple of sector size"));
+        }
+        let mut tmp = data.to_vec();
+        for (i, chunk) in tmp.chunks_mut(ss).enumerate() {
+            self.cipher.encrypt_sector(first + i as u64, chunk)?;
+        }
+        self.backend.write_sectors(first, &tmp)
     }
 
     pub fn backend(&self) -> &B {

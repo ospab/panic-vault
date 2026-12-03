@@ -150,12 +150,21 @@ mod imp {
         Ok(())
     }
 
-    pub fn call(mut op: serde_json::Value, timeout: Duration) -> Result<serde_json::Value, String> {
+    /// Выполнить операцию хелпера. Пока она идёт, прогресс из `progress.json` (хелпер пишет
+    /// его с тем же `id`) передаётся в `on_progress`. `timeout` отсчитывается от последнего
+    /// сообщения о прогрессе: долгая, но живая операция (разметка большой флешки) не обрывается.
+    pub fn call(
+        mut op: serde_json::Value,
+        timeout: Duration,
+        on_progress: &mut dyn FnMut(&serde_json::Value),
+    ) -> Result<serde_json::Value, String> {
         let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = state_dir();
         let op_path = dir.join("op.json");
         let res_path = dir.join("result.json");
+        let prog_path = dir.join("progress.json");
         let _ = std::fs::remove_file(&res_path);
+        let _ = std::fs::remove_file(&prog_path);
         let id = new_id();
         op["id"] = serde_json::json!(id);
         std::fs::write(&op_path, serde_json::to_vec(&op).map_err(|e| e.to_string())?)
@@ -164,12 +173,25 @@ mod imp {
             let _ = std::fs::remove_file(&op_path);
             return Err(e);
         }
-        let deadline = Instant::now() + timeout;
+        let mut deadline = Instant::now() + timeout;
+        let mut last_prog = Vec::new();
         loop {
+            if let Ok(b) = std::fs::read(&prog_path) {
+                if b != last_prog {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) {
+                        if v["id"].as_str() == Some(id.as_str()) {
+                            on_progress(&v);
+                            deadline = Instant::now() + timeout;
+                        }
+                    }
+                    last_prog = b;
+                }
+            }
             if let Ok(b) = std::fs::read(&res_path) {
                 if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) {
                     if v["id"].as_str() == Some(id.as_str()) {
                         let _ = std::fs::remove_file(&res_path);
+                        let _ = std::fs::remove_file(&prog_path);
                         if v["ok"].as_bool() == Some(true) {
                             return Ok(v);
                         }
@@ -216,42 +238,59 @@ pub fn mounts() -> Vec<MountInfo> {
 }
 
 #[cfg(windows)]
-pub fn mount(device: &str, header: &str, keyfile: &str, password: &str, drive: &str, read_only: bool) -> Result<String, String> {
+pub fn mount(
+    device: &str,
+    header: &str,
+    keyfile: &str,
+    password: &str,
+    drive: &str,
+    read_only: bool,
+    on_progress: &mut dyn FnMut(&serde_json::Value),
+) -> Result<String, String> {
     let v = imp::call(
         serde_json::json!({
             "op": "nbd-mount", "device": device, "header": header, "keyfile": keyfile,
             "password": password, "drive": drive, "read_only": read_only,
         }),
         std::time::Duration::from_secs(120),
+        on_progress,
     )?;
     Ok(v["drive"].as_str().unwrap_or(drive).to_string())
 }
 
 #[cfg(windows)]
 pub fn unmount(drive: &str, hard: bool) -> Result<(), String> {
-    imp::call(serde_json::json!({ "op": "nbd-umount", "drive": drive, "hard": hard }), std::time::Duration::from_secs(90))
+    imp::call(serde_json::json!({ "op": "nbd-umount", "drive": drive, "hard": hard }), std::time::Duration::from_secs(90), &mut |_| {})
         .map(|_| ())
 }
 
 #[cfg(windows)]
 pub fn unmount_all(hard: bool) -> Result<(), String> {
-    imp::call(serde_json::json!({ "op": "nbd-umount-all", "hard": hard }), std::time::Duration::from_secs(120)).map(|_| ())
+    imp::call(serde_json::json!({ "op": "nbd-umount-all", "hard": hard }), std::time::Duration::from_secs(120), &mut |_| {}).map(|_| ())
 }
 
 #[cfg(windows)]
 pub fn list_drives() -> Result<Vec<serde_json::Value>, String> {
-    let v = imp::call(serde_json::json!({ "op": "list" }), std::time::Duration::from_secs(60))?;
+    let v = imp::call(serde_json::json!({ "op": "list" }), std::time::Duration::from_secs(60), &mut |_| {})?;
     Ok(v["drives"].as_array().cloned().unwrap_or_default())
 }
 
 #[cfg(windows)]
-pub fn create_raw(device: &str, header: &str, keyfile: &str, password: &str, kdf: &str) -> Result<(), String> {
+pub fn create_raw(
+    device: &str,
+    header: &str,
+    keyfile: &str,
+    password: &str,
+    kdf: &str,
+    on_progress: &mut dyn FnMut(&serde_json::Value),
+) -> Result<(), String> {
     imp::call(
         serde_json::json!({
             "op": "create", "device": device, "header": header, "keyfile": keyfile,
             "password": password, "kdf": kdf,
         }),
-        std::time::Duration::from_secs(600),
+        std::time::Duration::from_secs(120),
+        on_progress,
     )
     .map(|_| ())
 }
@@ -274,7 +313,7 @@ pub fn mounts() -> Vec<MountInfo> {
     Vec::new()
 }
 #[cfg(not(windows))]
-pub fn mount(_: &str, _: &str, _: &str, _: &str, _: &str, _: bool) -> Result<String, String> {
+pub fn mount(_: &str, _: &str, _: &str, _: &str, _: &str, _: bool, _: &mut dyn FnMut(&serde_json::Value)) -> Result<String, String> {
     Err(NA.into())
 }
 #[cfg(not(windows))]
@@ -290,6 +329,6 @@ pub fn list_drives() -> Result<Vec<serde_json::Value>, String> {
     Err(NA.into())
 }
 #[cfg(not(windows))]
-pub fn create_raw(_: &str, _: &str, _: &str, _: &str, _: &str) -> Result<(), String> {
+pub fn create_raw(_: &str, _: &str, _: &str, _: &str, _: &str, _: &mut dyn FnMut(&serde_json::Value)) -> Result<(), String> {
     Err(NA.into())
 }

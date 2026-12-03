@@ -6,6 +6,7 @@
 
 mod helper;
 mod platform;
+mod progress;
 mod settings;
 
 use std::path::PathBuf;
@@ -20,6 +21,7 @@ use pv_core::{create_volume, open_volume, BlockBackend, Credential, EncryptedVol
 use pv_core::RawBackend;
 
 pub use settings::Settings;
+use progress::{CountRead, CountWrite, Progress};
 
 /// Размер XTS-сектора тома.
 const SECTOR_SIZE: usize = 4096;
@@ -57,6 +59,13 @@ impl BlockBackend for AppBackend {
             AppBackend::File(b) => b.write_sector(index, buf),
             #[cfg(windows)]
             AppBackend::Raw(b) => b.write_sector(index, buf),
+        }
+    }
+    fn write_sectors(&mut self, first: u64, buf: &[u8]) -> Result<(), pv_core::Error> {
+        match self {
+            AppBackend::File(b) => b.write_sectors(first, buf),
+            #[cfg(windows)]
+            AppBackend::Raw(b) => b.write_sectors(first, buf),
         }
     }
     fn flush(&mut self) -> Result<(), pv_core::Error> {
@@ -283,7 +292,9 @@ async fn import_vault(app: tauri::AppHandle, name: String, vault_src: String, he
     if dest.exists() {
         return Err("A file with this name already exists — choose another name".into());
     }
-    if let Err(e) = platform::copy_in(&app, &vault_src, &dest) {
+    let mut pr = Progress::new(&app, 0);
+    pr.stage("copy", std::fs::metadata(&vault_src).map(|m| m.len()).unwrap_or(0));
+    if let Err(e) = platform::copy_in(&app, &vault_src, &dest, &mut pr) {
         let _ = std::fs::remove_file(&dest);
         return Err(e);
     }
@@ -399,6 +410,8 @@ async fn create_vault(
     let kdf = KdfParams::by_name(&state.settings.lock().unwrap().kdf);
 
     let sector_count = size_mb * 1024 * 1024 / SECTOR_SIZE as u64;
+    let mut pr = Progress::new(&app, 3);
+    pr.stage("kdf", 0);
     let backend = FileBackend::create(&vault_path, SECTOR_SIZE, sector_count).map_err(err)?;
     let cred = match keyfile {
         Some(k) => Credential::with_keyfile(password.into_bytes(), k),
@@ -406,7 +419,8 @@ async fn create_vault(
     };
     let result = (|| -> CmdResult<(Vec<u8>, EncryptedVolume<AppBackend>)> {
         let (hdr, mut vol) = create_volume(&[cred], kdf, AppBackend::File(backend)).map_err(err)?;
-        vaultfs::format(&mut vol, &name).map_err(err)?;
+        pr.stage("format", 0);
+        vaultfs::format_with_progress(&mut vol, &name, &mut |d, t| pr.set(d, t)).map_err(err)?;
         Ok((hdr, vol))
     })();
     let (header_bytes, volume) = match result {
@@ -422,6 +436,7 @@ async fn create_vault(
     }
 
     push_recent(&app, &state, settings::Recent::new("file", &vault_path, &header_path, &keyfile_path, &name));
+    pr.stage("scan", 0);
     let mut s = VaultSession::new(volume, Layout::Fat, vault_path, header_path, keyfile_path);
     let st = status_of(&mut s);
     *state.session.lock().unwrap() = Some(s);
@@ -460,6 +475,8 @@ async fn open_vault(
         AppBackend::File(FileBackend::open(&vault_path, header.sector_size as usize).map_err(err)?)
     };
 
+    let mut pr = Progress::new(&app, 0);
+    pr.stage("kdf", 0);
     let volume = open_volume(&header_bytes, password.as_bytes(), keyfile.as_deref(), backend)
         .map_err(|_| "Wrong password, key file or header".to_string())?;
     let layout = vaultfs::detect_layout(&volume);
@@ -469,9 +486,11 @@ async fn open_vault(
     let mut volume = volume;
     let mut layout = layout;
     if layout == Layout::Empty {
-        vaultfs::format(&mut volume, "PANICVAULT").map_err(err)?;
+        pr.stage("format", 0);
+        vaultfs::format_with_progress(&mut volume, "PANICVAULT", &mut |d, t| pr.set(d, t)).map_err(err)?;
         layout = Layout::Fat;
     }
+    pr.stage("scan", 0);
     let mut s = VaultSession::new(volume, layout, vault_path, header_path, keyfile_path);
     let st = status_of(&mut s);
     *state.session.lock().unwrap() = Some(s);
@@ -480,7 +499,8 @@ async fn open_vault(
 
 /// Перенести том старого формата (VaultStore) в FAT.
 #[tauri::command]
-async fn migrate_vault(state: State<'_, AppState>) -> CmdResult<usize> {
+async fn migrate_vault(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdResult<usize> {
+    Progress::new(&app, 0).stage("migrate", 0);
     let mut g = state.session.lock().unwrap();
     let s = g.as_mut().ok_or("The vault is locked")?;
     if s.layout != Layout::Legacy {
@@ -523,6 +543,8 @@ async fn change_password(
     let header_bytes = platform::read_any(&app, &header_path).map_err(err)?;
     let header = Header::decode(&header_bytes).map_err(err)?;
     let old_k = read_keyfile(&app, &old_keyfile)?;
+    let mut pr = Progress::new(&app, 2);
+    pr.stage("kdf", 0);
     let master = header
         .open(old_password.as_bytes(), old_k.as_deref())
         .map_err(|_| "The current password or key file is wrong".to_string())?;
@@ -532,6 +554,7 @@ async fn change_password(
         None => Credential::password_only(new_password.into_bytes()),
     };
     let kdf = KdfParams::by_name(&state.settings.lock().unwrap().kdf);
+    pr.stage("kdf", 0);
     let new_header = header.rekey(&master, &[cred], kdf).map_err(err)?;
     platform::write_any(&app, &header_path, &new_header)?;
     let mut g = state.session.lock().unwrap();
@@ -541,6 +564,109 @@ async fn change_password(
         }
     }
     Ok(())
+}
+
+/// Изменить размер открытого файлового хранилища (увеличить или уменьшить).
+///
+/// FAT нельзя растянуть на месте — размер таблиц задаётся при разметке. Поэтому создаётся
+/// контейнер нового размера с тем же мастер-ключом (заголовок от размера не зависит и
+/// остаётся прежним), в него переписываются все файлы, после чего он заменяет старый.
+/// При любой ошибке старый контейнер остаётся нетронутым.
+#[tauri::command]
+async fn resize_vault(app: tauri::AppHandle, state: State<'_, AppState>, password: String, size_mb: u64) -> CmdResult<VaultStatus> {
+    let mut g = state.session.lock().unwrap();
+    let s = g.as_mut().ok_or("The vault is locked")?;
+    if is_raw_path(&s.vault_path) {
+        return Err("The size of a flash drive vault is fixed".into());
+    }
+    if s.layout != Layout::Fat {
+        return Err("The vault has an unknown format".into());
+    }
+    let (total, free) = s.stats;
+    let used = total.saturating_sub(free);
+    let new_bytes = size_mb * 1024 * 1024;
+    if size_mb < 16 {
+        return Err("The vault must be at least 16 MB".into());
+    }
+    // Запас на служебные структуры FAT и кластерное округление.
+    if new_bytes < used + used / 20 + 8 * 1024 * 1024 {
+        return Err("The files do not fit into the new size".into());
+    }
+    if helper::mounts().iter().any(|m| m.device.eq_ignore_ascii_case(&s.vault_path)) {
+        return Err("Unmount the drive first".into());
+    }
+
+    let mut pr = Progress::new(&app, 3);
+    pr.stage("kdf", 0);
+    let header_bytes = platform::read_any(&app, &s.header_path).map_err(err)?;
+    let header = Header::decode(&header_bytes).map_err(err)?;
+    let keyfile = read_keyfile(&app, &s.keyfile_path)?;
+    let master = header
+        .open(password.as_bytes(), keyfile.as_deref())
+        .map_err(|_| "Wrong password, key file or header".to_string())?;
+
+    let path = PathBuf::from(&s.vault_path);
+    let tmp = path.with_extension("pv-resize");
+    let ss = header.sector_size as usize;
+    let build = |pr: &mut Progress, s: &mut VaultSession| -> CmdResult<()> {
+        let backend = FileBackend::create(&tmp, ss, new_bytes / ss as u64).map_err(err)?;
+        let mut vol = EncryptedVolume::new(AppBackend::File(backend), &master).map_err(err)?;
+        pr.stage("format", 0);
+        vaultfs::format_with_progress(&mut vol, "PANICVAULT", &mut |d, t| pr.set(d, t)).map_err(err)?;
+        pr.stage("resize", used);
+        let src = VaultFs::open(&mut s.volume).map_err(err)?;
+        {
+            let dst = VaultFs::open(&mut vol).map_err(err)?;
+            for (rel, _) in src.walk("").map_err(err)? {
+                if let Some(dir) = rel.strip_suffix('/') {
+                    dst.mkdir_all(dir).map_err(err)?;
+                } else {
+                    pr.item(&rel);
+                    src.with_reader(&rel, |r| dst.write_file(&rel, &mut CountRead { inner: r, progress: &mut *pr }))
+                        .map_err(|e| format!("{rel}: {e}"))?;
+                }
+            }
+            dst.close().map_err(err)?;
+        }
+        src.close().map_err(err)?;
+        vol.flush().map_err(err)
+    };
+    if let Err(e) = build(&mut pr, s) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    // Подмена: старый контейнер закрываем и заменяем новым.
+    let old = g.take().expect("checked above");
+    let (vault_path, header_path, keyfile_path) = (old.vault_path.clone(), old.header_path.clone(), old.keyfile_path.clone());
+    drop(old);
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Cannot replace the container: {e}")
+    })?;
+    let backend = FileBackend::open(&path, ss).map_err(err)?;
+    let volume = EncryptedVolume::new(AppBackend::File(backend), &master).map_err(err)?;
+    pr.stage("scan", 0);
+    let mut s = VaultSession::new(volume, Layout::Fat, vault_path, header_path, keyfile_path);
+    let st = status_of(&mut s);
+    *g = Some(s);
+    Ok(st)
+}
+
+/// Переименовать хранилище в списке (отображаемое имя).
+#[tauri::command]
+fn rename_vault(app: tauri::AppHandle, state: State<'_, AppState>, vault: String, name: String) -> CmdResult<Settings> {
+    let name = name.trim().to_string();
+    if name.is_empty() {
+        return Err("The name cannot be empty".into());
+    }
+    let mut st = state.settings.lock().unwrap();
+    match st.recent.iter_mut().find(|r| r.vault == vault) {
+        Some(r) => r.name = name,
+        None => return Err("The vault is not in the list".into()),
+    }
+    st.save(&app)?;
+    Ok(st.clone())
 }
 
 /// Сохранить копию заголовка (резервная копия на отдельный носитель).
@@ -637,9 +763,11 @@ async fn fs_rename(state: State<'_, AppState>, from: String, to: String) -> CmdR
 #[tauri::command]
 async fn fs_add(app: tauri::AppHandle, state: State<'_, AppState>, dir: String, sources: Vec<String>) -> CmdResult<usize> {
     let mut count = 0usize;
+    let mut pr = Progress::new(&app, 0);
+    pr.stage("add", sources.iter().map(|s| platform::source_size(s)).sum());
     with_fs_mut(&state, |fs| {
         for src in &sources {
-            count += platform::add_source(&app, fs, &dir, src)?;
+            count += platform::add_source(&app, fs, &dir, src, &mut pr)?;
         }
         Ok(())
     })?;
@@ -654,9 +782,12 @@ async fn fs_add_bytes(state: State<'_, AppState>, dir: String, name: String, dat
 
 /// Извлечь файлы/папки тома в каталог ОС (Windows).
 #[tauri::command]
-async fn fs_extract(state: State<'_, AppState>, paths: Vec<String>, dest_dir: String) -> CmdResult<usize> {
+async fn fs_extract(app: tauri::AppHandle, state: State<'_, AppState>, paths: Vec<String>, dest_dir: String) -> CmdResult<usize> {
     let dest = PathBuf::from(&dest_dir);
+    let mut pr = Progress::new(&app, 0);
     with_fs(&state, |fs| {
+        let total = paths.iter().map(|p| entry_size(fs, p)).sum();
+        pr.stage("extract", total);
         let mut n = 0;
         for p in &paths {
             let name = p.rsplit('/').next().unwrap_or(p).to_string();
@@ -668,14 +799,16 @@ async fn fs_extract(state: State<'_, AppState>, paths: Vec<String>, dest_dir: St
                     if rel.ends_with('/') {
                         std::fs::create_dir_all(&target).map_err(err)?;
                     } else {
-                        let mut f = std::fs::File::create(&target).map_err(err)?;
-                        fs.read_file(&join(p, &rel), &mut f).map_err(err)?;
+                        pr.item(&rel);
+                        let f = std::fs::File::create(&target).map_err(err)?;
+                        fs.read_file(&join(p, &rel), &mut CountWrite { inner: f, progress: &mut pr }).map_err(err)?;
                         n += 1;
                     }
                 }
             } else {
-                let mut f = std::fs::File::create(dest.join(&name)).map_err(err)?;
-                fs.read_file(p, &mut f).map_err(err)?;
+                pr.item(&name);
+                let f = std::fs::File::create(dest.join(&name)).map_err(err)?;
+                fs.read_file(p, &mut CountWrite { inner: f, progress: &mut pr }).map_err(err)?;
                 n += 1;
             }
         }
@@ -683,11 +816,24 @@ async fn fs_extract(state: State<'_, AppState>, paths: Vec<String>, dest_dir: St
     })
 }
 
+/// Размер файла или папки (рекурсивно) внутри тома — для полосы прогресса.
+fn entry_size(fs: &VaultFs<'_, AppBackend>, path: &str) -> u64 {
+    if fs.is_dir(path) {
+        return fs.walk(path).map(|v| v.iter().map(|(_, s)| *s).sum()).unwrap_or(0);
+    }
+    let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+    fs.list(parent).ok().and_then(|v| v.into_iter().find(|e| e.name == name)).map(|e| e.size).unwrap_or(0)
+}
+
 /// Сохранить один файл тома по пути/URI (Android: «Сохранить как…»).
 #[tauri::command]
 async fn fs_export(app: tauri::AppHandle, state: State<'_, AppState>, path: String, dest: String) -> CmdResult<()> {
     let mut buf = Vec::new();
-    with_fs(&state, |fs| fs.read_file(&path, &mut buf).map(|_| ()).map_err(err))?;
+    let mut pr = Progress::new(&app, 0);
+    with_fs(&state, |fs| {
+        pr.stage("extract", entry_size(fs, &path));
+        fs.read_file(&path, &mut CountWrite { inner: &mut buf, progress: &mut pr }).map(|_| ()).map_err(err)
+    })?;
     platform::write_any(&app, &dest, &buf)
 }
 
@@ -805,7 +951,8 @@ async fn mount_vault(
             *g = None;
         }
     }
-    let letter = helper::mount(&vault_path, &header_path, &keyfile_path, &password, &drive, read_only)?;
+    let mut pr = Progress::new(&app, 0);
+    let letter = helper::mount(&vault_path, &header_path, &keyfile_path, &password, &drive, read_only, &mut |v| pr.relay(v))?;
     platform::notify_drive(&letter, true);
     let kind = if is_raw_path(&vault_path) || vault_path == "auto" { "flash" } else { "file" };
     push_recent(&app, &state, settings::Recent::new(kind, &vault_path, &header_path, &keyfile_path, ""));
@@ -856,7 +1003,8 @@ async fn create_raw_vault(
         return Err("Choose the device and the header location and set a password".into());
     }
     let kdf = state.settings.lock().unwrap().kdf.clone();
-    helper::create_raw(&device_path, &header_path, &keyfile_path, &password, &kdf)?;
+    let mut pr = Progress::new(&app, 0);
+    helper::create_raw(&device_path, &header_path, &keyfile_path, &password, &kdf, &mut |v| pr.relay(v))?;
     push_recent(&app, &state, settings::Recent::new("flash", &device_path, &header_path, &keyfile_path, ""));
     Ok(())
 }
@@ -881,6 +1029,8 @@ pub fn run() {
             get_settings,
             save_settings,
             recent_remove,
+            resize_vault,
+            rename_vault,
             license_status,
             license_machine_id,
             license_activate,
