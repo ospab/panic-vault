@@ -5,6 +5,8 @@
 //! (Argon2id) передаётся с `total = 0` — фронтенд показывает его без процентов.
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -33,13 +35,29 @@ pub struct Progress {
 
 const EVERY: Duration = Duration::from_millis(100);
 
+/// Сколько долгих операций идёт сейчас и что сообщила последняя. Пока счётчик не ноль,
+/// окно не закрывается без подтверждения (см. `run`).
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static LAST: Mutex<Option<Payload>> = Mutex::new(None);
+
+/// Идёт ли сейчас долгая операция; если да — её последний этап.
+pub fn active() -> Option<Payload> {
+    if ACTIVE.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
+    Some(LAST.lock().unwrap_or_else(|p| p.into_inner()).clone().unwrap_or_default())
+}
+
 impl Progress {
+    /// Начать операцию. Пока объект жив, операция считается активной.
     pub fn new(app: &AppHandle, steps: u32) -> Self {
+        ACTIVE.fetch_add(1, Ordering::SeqCst);
         Progress { app: app.clone(), p: Payload { steps, ..Default::default() }, last: Instant::now() - EVERY }
     }
 
     fn emit(&mut self) {
         self.last = Instant::now();
+        *LAST.lock().unwrap_or_else(|p| p.into_inner()) = Some(self.p.clone());
         let _ = self.app.emit("progress", self.p.clone());
     }
 
@@ -79,6 +97,14 @@ impl Progress {
         if let Ok(p) = serde_json::from_value::<Payload>(v.clone()) {
             self.p = p;
             self.emit();
+        }
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if ACTIVE.fetch_sub(1, Ordering::SeqCst) == 1 {
+            *LAST.lock().unwrap_or_else(|p| p.into_inner()) = None;
         }
     }
 }

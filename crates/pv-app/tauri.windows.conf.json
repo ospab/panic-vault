@@ -1,0 +1,15 @@
+{
+  "app": {
+    "windows": [
+      {
+        "title": "Panic Vault",
+        "width": 1120,
+        "height": 740,
+        "minWidth": 480,
+        "minHeight": 520,
+        "resizable": true,
+        "visible": false
+      }
+    ]
+  }
+}

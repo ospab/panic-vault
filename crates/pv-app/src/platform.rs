@@ -33,7 +33,9 @@ fn is_uri(p: &str) -> bool {
 #[cfg(desktop)]
 pub fn plugins(b: tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry> {
     use tauri_plugin_global_shortcut::ShortcutState;
-    b.plugin(
+    // Один экземпляр: приложение может уже работать в трее — повторный запуск открывает его окно.
+    b.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
+    .plugin(
         tauri_plugin_global_shortcut::Builder::new()
             .with_handler(|app, _shortcut, event| {
                 if event.state() == ShortcutState::Pressed {
@@ -83,6 +85,96 @@ pub fn apply_hotkey(app: &tauri::AppHandle, hotkey: &str) {
 
 #[cfg(mobile)]
 pub fn apply_hotkey(_: &tauri::AppHandle, _: &str) {}
+
+// ─── Работа в фоне (Windows): трей, автозапуск ───────────────────────────────────
+//
+// Глобальную комбинацию Windows доставляет только процессу в сеансе пользователя, поэтому
+// «демон» — само приложение без окна: запускается при входе с ключом `--background`, живёт
+// в трее, закрытие окна его прячет. Горячая клавиша паники и таймер бездействия работают,
+// пока процесс жив.
+
+#[cfg(desktop)]
+pub fn show_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+#[cfg(desktop)]
+pub fn setup_background(app: &tauri::AppHandle, enabled: bool) {
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+
+    let hidden_start = std::env::args().any(|a| a == "--background");
+    if !(hidden_start && enabled) {
+        show_main(app);
+    }
+    let build = || -> tauri::Result<()> {
+        let open = MenuItem::with_id(app, "open", "Открыть Panic Vault", true, None::<&str>)?;
+        let panic = MenuItem::with_id(app, "panic", "Паника", true, None::<&str>)?;
+        let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+        let sep = PredefinedMenuItem::separator(app)?;
+        let menu = Menu::with_items(app, &[&open, &panic, &sep, &quit])?;
+        let mut tb = TrayIconBuilder::with_id("main")
+            .tooltip("Panic Vault")
+            .menu(&menu)
+            .show_menu_on_left_click(false)
+            .on_menu_event(|app, e| match e.id().as_ref() {
+                "open" => show_main(app),
+                "panic" => hotkey_panic(app.clone()),
+                "quit" => crate::request_quit(app),
+                _ => {}
+            })
+            .on_tray_icon_event(|tray, e| {
+                if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+                    show_main(tray.app_handle());
+                }
+            });
+        if let Some(icon) = app.default_window_icon() {
+            tb = tb.icon(icon.clone());
+        }
+        tb.build(app)?;
+        Ok(())
+    };
+    if let Err(e) = build() {
+        eprintln!("tray: {e}");
+    }
+    apply_background(app, enabled);
+}
+
+#[cfg(desktop)]
+pub fn apply_background(app: &tauri::AppHandle, enabled: bool) {
+    if let Some(t) = app.tray_by_id("main") {
+        let _ = t.set_visible(enabled);
+    }
+    set_autostart(enabled);
+}
+
+#[cfg(windows)]
+fn set_autostart(enabled: bool) {
+    use std::os::windows::process::CommandExt;
+    const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+    let mut c = std::process::Command::new("reg");
+    c.creation_flags(0x0800_0000).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    if enabled {
+        let Ok(exe) = std::env::current_exe() else { return };
+        let cmd = format!("\"{}\" --background", exe.display());
+        c.args(["add", KEY, "/v", "Panic Vault", "/t", "REG_SZ", "/d", &cmd, "/f"]);
+    } else {
+        c.args(["delete", KEY, "/v", "Panic Vault", "/f"]);
+    }
+    let _ = c.status();
+}
+
+#[cfg(all(desktop, not(windows)))]
+fn set_autostart(_: bool) {}
+
+#[cfg(mobile)]
+pub fn setup_background(_: &tauri::AppHandle, _: bool) {}
+#[cfg(mobile)]
+pub fn apply_background(_: &tauri::AppHandle, _: bool) {}
 
 // ─── Диалоги ────────────────────────────────────────────────────────────────────
 

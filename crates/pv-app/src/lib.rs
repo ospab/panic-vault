@@ -4,6 +4,7 @@
 //! фронтенду файловый менеджер внутри тома (FAT, см. `pv_core::vaultfs`), подключение тома
 //! как диска Windows через elevated-хелпер, настройки и режим «Паника».
 
+mod guard;
 mod helper;
 mod platform;
 mod progress;
@@ -152,19 +153,55 @@ async fn app_info(app: tauri::AppHandle) -> AppInfo {
 
 #[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> Settings {
-    state.settings.lock().unwrap().clone()
+    public(&state.settings.lock().unwrap())
+}
+
+/// Настройки для фронтенда: без соли и хэша пароля-ловушки (только признак «задан»).
+fn public(s: &Settings) -> Settings {
+    let mut p = s.clone();
+    p.duress_salt.clear();
+    if !p.duress_hash.is_empty() {
+        p.duress_hash = "set".into();
+    }
+    p
 }
 
 #[tauri::command]
 fn save_settings(app: tauri::AppHandle, state: State<'_, AppState>, settings: Settings) -> CmdResult<Settings> {
     let mut s = settings;
+    {
+        // Поля, которые ведёт только бэкенд, фронтенд не перезаписывает.
+        let cur = state.settings.lock().unwrap();
+        s.duress_salt = cur.duress_salt.clone();
+        s.duress_hash = cur.duress_hash.clone();
+        s.last_checkin = cur.last_checkin;
+        // Включение таймера (или смена срока) отсчитывается от текущего момента.
+        if s.deadman_days != cur.deadman_days && s.deadman_days > 0 {
+            s.last_checkin = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+        }
+    }
     if !s.remember_recent {
         s.recent.clear();
     }
     s.save(&app)?;
     *state.settings.lock().unwrap() = s.clone();
     platform::apply_hotkey(&app, &s.panic_hotkey);
-    Ok(s)
+    platform::apply_background(&app, s.background);
+    guard::write_deadman_file(&app, &s);
+    Ok(public(&s))
+}
+
+/// Задать или снять (пустой строкой) пароль-ловушку.
+#[tauri::command]
+async fn set_duress_password(app: tauri::AppHandle, state: State<'_, AppState>, password: String) -> CmdResult<Settings> {
+    let mut s = state.settings.lock().unwrap().clone();
+    guard::set_duress(&mut s, &password)?;
+    s.save(&app)?;
+    *state.settings.lock().unwrap() = s.clone();
+    Ok(public(&s))
 }
 
 fn push_recent(app: &tauri::AppHandle, state: &AppState, r: settings::Recent) {
@@ -435,6 +472,7 @@ async fn create_vault(
         return Err(format!("Cannot write the header: {e}"));
     }
 
+    guard::checkin(&app);
     push_recent(&app, &state, settings::Recent::new("file", &vault_path, &header_path, &keyfile_path, &name));
     pr.stage("scan", 0);
     let mut s = VaultSession::new(volume, Layout::Fat, vault_path, header_path, keyfile_path);
@@ -454,6 +492,10 @@ async fn open_vault(
 ) -> CmdResult<VaultStatus> {
     if vault_path.is_empty() || header_path.is_empty() {
         return Err("Choose the vault and its header".into());
+    }
+    if guard::is_duress(&app, &password) {
+        guard::trigger_duress(&app);
+        return Err("Wrong password, key file or header".into());
     }
     if let Some(m) = helper::mounts().into_iter().find(|m| m.device.eq_ignore_ascii_case(&vault_path)) {
         return Err(format!("This vault is mounted as drive {}: — unmount it first", m.letter));
@@ -481,6 +523,7 @@ async fn open_vault(
         .map_err(|_| "Wrong password, key file or header".to_string())?;
     let layout = vaultfs::detect_layout(&volume);
 
+    guard::checkin(&app);
     let kind = if is_raw_path(&vault_path) { "flash" } else { "file" };
     push_recent(&app, &state, settings::Recent::new(kind, &vault_path, &header_path, &keyfile_path, ""));
     let mut volume = volume;
@@ -500,7 +543,8 @@ async fn open_vault(
 /// Перенести том старого формата (VaultStore) в FAT.
 #[tauri::command]
 async fn migrate_vault(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdResult<usize> {
-    Progress::new(&app, 0).stage("migrate", 0);
+    let mut pr = Progress::new(&app, 0);
+    pr.stage("migrate", 0);
     let mut g = state.session.lock().unwrap();
     let s = g.as_mut().ok_or("The vault is locked")?;
     if s.layout != Layout::Legacy {
@@ -519,9 +563,11 @@ fn lock_vault(state: State<'_, AppState>) {
 
 /// Закрыть сессию и отключить все диски (автоблокировка, выход).
 #[tauri::command]
-async fn lock_all(state: State<'_, AppState>) -> CmdResult<()> {
+async fn lock_all(app: tauri::AppHandle, state: State<'_, AppState>) -> CmdResult<()> {
     *state.session.lock().unwrap() = None;
     if !helper::mounts().is_empty() {
+        let mut pr = Progress::new(&app, 0);
+        pr.stage("unmount", 0);
         helper::unmount_all(false)?;
     }
     Ok(())
@@ -539,6 +585,10 @@ async fn change_password(
 ) -> CmdResult<()> {
     if new_password.is_empty() {
         return Err("The new password cannot be empty".into());
+    }
+    if guard::is_duress(&app, &old_password) {
+        guard::trigger_duress(&app);
+        return Err("The current password or key file is wrong".into());
     }
     let header_bytes = platform::read_any(&app, &header_path).map_err(err)?;
     let header = Header::decode(&header_bytes).map_err(err)?;
@@ -574,6 +624,10 @@ async fn change_password(
 /// При любой ошибке старый контейнер остаётся нетронутым.
 #[tauri::command]
 async fn resize_vault(app: tauri::AppHandle, state: State<'_, AppState>, password: String, size_mb: u64) -> CmdResult<VaultStatus> {
+    if guard::is_duress(&app, &password) {
+        guard::trigger_duress(&app);
+        return Err("Wrong password, key file or header".into());
+    }
     let mut g = state.session.lock().unwrap();
     let s = g.as_mut().ok_or("The vault is locked")?;
     if is_raw_path(&s.vault_path) {
@@ -876,14 +930,45 @@ fn burn_header(app: &tauri::AppHandle, path: &str) -> CmdResult<()> {
     Ok(())
 }
 
+/// Заголовки всех известных хранилищ: список недавних и тома во внутренней памяти.
+pub(crate) fn known_headers(app: &tauri::AppHandle, s: &Settings) -> Vec<String> {
+    let mut out: Vec<String> = s.recent.iter().map(|r| r.header.clone()).filter(|h| !h.is_empty()).collect();
+    if let Ok(rd) = std::fs::read_dir(platform::vaults_dir(app)) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) == Some("pvh") {
+                out.push(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    out.dedup();
+    out
+}
+
+/// Сжечь всё: закрыть сессию, отключить диски, уничтожить заголовки всех известных
+/// хранилищ (ловушка, таймер бездействия).
+pub(crate) fn burn_everything(app: &tauri::AppHandle, clear_recent: bool) -> PanicReport {
+    panic_impl(app, true, true, clear_recent)
+}
+
 /// Выполнить панику. `burn` — уничтожить заголовки (необратимо), иначе только «замок».
 pub(crate) fn do_panic(app: &tauri::AppHandle, burn: bool) -> PanicReport {
+    let (all, clear) = {
+        let st = app.state::<AppState>();
+        let s = st.settings.lock().unwrap();
+        (s.panic_burn_all, s.panic_clear_recent)
+    };
+    panic_impl(app, burn, all, clear)
+}
+
+fn panic_impl(app: &tauri::AppHandle, burn: bool, all: bool, clear_recent: bool) -> PanicReport {
     let state = app.state::<AppState>();
     let settings = state.settings.lock().unwrap().clone();
     let mut rep = PanicReport::default();
 
-    // 1. Ключи — первыми.
-    let session = state.session.lock().unwrap().take();
+    // 1. Ключи — первыми. try_lock: сессию может держать идущая операция — тогда её ключи
+    // остаются до конца операции, но заголовки всё равно сгорят ниже.
+    let session = state.session.try_lock().ok().and_then(|mut g| g.take());
     let mounts = helper::mounts();
     // 2. Диски — жёстко, без ожидания.
     if !mounts.is_empty() {
@@ -897,6 +982,14 @@ pub(crate) fn do_panic(app: &tauri::AppHandle, burn: bool) -> PanicReport {
         if let Some(s) = &session {
             headers.push((s.header_path.clone(), s.keyfile_path.clone()));
         }
+        if all {
+            for r in &settings.recent {
+                headers.push((r.header.clone(), r.keyfile.clone()));
+            }
+            for h in known_headers(app, &settings) {
+                headers.push((h, String::new()));
+            }
+        }
         for (h, k) in headers {
             if h.is_empty() || rep.burned_headers.contains(&h) {
                 continue;
@@ -909,7 +1002,7 @@ pub(crate) fn do_panic(app: &tauri::AppHandle, burn: bool) -> PanicReport {
                 let _ = burn_header(app, &k);
             }
         }
-        if settings.panic_clear_recent {
+        if clear_recent {
             let mut s = state.settings.lock().unwrap();
             s.recent.clear();
             let _ = s.save(app);
@@ -943,6 +1036,10 @@ async fn mount_vault(
     drive: String,
     read_only: bool,
 ) -> CmdResult<String> {
+    if guard::is_duress(&app, &password) {
+        guard::trigger_duress(&app);
+        return Err("Wrong password, key file or header".into());
+    }
     require_paid("Mounting as a drive")?;
     // Сессия этого же тома держит файл — закрываем её.
     {
@@ -953,6 +1050,7 @@ async fn mount_vault(
     }
     let mut pr = Progress::new(&app, 0);
     let letter = helper::mount(&vault_path, &header_path, &keyfile_path, &password, &drive, read_only, &mut |v| pr.relay(v))?;
+    guard::checkin(&app);
     platform::notify_drive(&letter, true);
     let kind = if is_raw_path(&vault_path) || vault_path == "auto" { "flash" } else { "file" };
     push_recent(&app, &state, settings::Recent::new(kind, &vault_path, &header_path, &keyfile_path, ""));
@@ -963,7 +1061,9 @@ async fn mount_vault(
 }
 
 #[tauri::command]
-async fn unmount_drive(drive: String, hard: bool) -> CmdResult<()> {
+async fn unmount_drive(app: tauri::AppHandle, drive: String, hard: bool) -> CmdResult<()> {
+    let mut pr = Progress::new(&app, 0);
+    pr.stage("unmount", 0);
     helper::unmount(&drive, hard)?;
     platform::notify_drive(&drive, false);
     Ok(())
@@ -1005,8 +1105,30 @@ async fn create_raw_vault(
     let kdf = state.settings.lock().unwrap().kdf.clone();
     let mut pr = Progress::new(&app, 0);
     helper::create_raw(&device_path, &header_path, &keyfile_path, &password, &kdf, &mut |v| pr.relay(v))?;
+    guard::checkin(&app);
     push_recent(&app, &state, settings::Recent::new("flash", &device_path, &header_path, &keyfile_path, ""));
     Ok(())
+}
+
+/// Закрыть приложение, не дожидаясь идущей операции (пользователь подтвердил).
+#[tauri::command]
+fn force_close(app: tauri::AppHandle) {
+    FORCE_CLOSE.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.exit(0);
+}
+
+static FORCE_CLOSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Выход из трея: если идёт операция — показать окно и спросить, иначе выйти.
+pub(crate) fn request_quit(app: &tauri::AppHandle) {
+    use tauri::Emitter;
+    if let Some(p) = progress::active() {
+        platform::show_main(app);
+        let _ = app.emit("close-blocked", p);
+        return;
+    }
+    FORCE_CLOSE.store(true, std::sync::atomic::Ordering::SeqCst);
+    app.exit(0);
 }
 
 // ─── Запуск ─────────────────────────────────────────────────────────────────────
@@ -1021,7 +1143,13 @@ pub fn run() {
             let handle = app.handle().clone();
             let s = Settings::load(&handle);
             platform::apply_hotkey(&handle, &s.panic_hotkey);
+            let background = s.background;
+            guard::write_deadman_file(&handle, &s);
             *app.state::<AppState>().settings.lock().unwrap() = s;
+            // Таймер бездействия проверяется до того, как пользователь что-либо увидит.
+            guard::check_deadman(&handle);
+            guard::start_watchdog(&handle);
+            platform::setup_background(&handle, background);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1069,15 +1197,41 @@ pub fn run() {
             open_path,
             list_usb_drives,
             create_raw_vault,
+            force_close,
+            set_duress_password,
         ])
+        // Закрытие окна во время долгой операции (шифрование флешки, разметка, перенос файлов)
+        // оборвало бы её на середине — спрашиваем фронтенд, а он — пользователя.
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                let background = cfg!(desktop)
+                    && window.app_handle().state::<AppState>().settings.lock().unwrap().background;
+                if background && !FORCE_CLOSE.load(std::sync::atomic::Ordering::SeqCst) {
+                    // Работа в фоне: крестик прячет окно в трей, паника и таймер продолжают работать.
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else if !FORCE_CLOSE.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(p) = progress::active() {
+                        api.prevent_close();
+                        use tauri::Emitter;
+                        let _ = window.emit("close-blocked", p);
+                    }
+                }
+            }
+        })
         .build(tauri::generate_context!())
         .expect("error while building Panic Vault")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { .. } = event {
                 let st = app.state::<AppState>();
-                *st.session.lock().unwrap() = None;
+                // try_lock: при принудительном закрытии сессию может держать идущая операция —
+                // ждать её нельзя; ключи всё равно исчезнут вместе с процессом.
+                if let Ok(mut s) = st.session.try_lock() {
+                    *s = None;
+                }
                 let unmount = st.settings.lock().unwrap().unmount_on_exit;
-                if unmount && !helper::mounts().is_empty() {
+                // Во время операции хелпера (подключение) отключение встало бы в очередь за ней.
+                if unmount && progress::active().is_none() && !helper::mounts().is_empty() {
                     let _ = helper::unmount_all(false);
                 }
             }

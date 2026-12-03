@@ -81,6 +81,7 @@ function busy(on, text = "") {
   $("busy").hidden = !on;
   $("busy-text").textContent = text;
   if (!on || text) { $("prog").hidden = true; $("busy-spin").hidden = false; }
+  if (!on) $("close-ask").hidden = true;
 }
 
 // Прогресс долгих операций (событие `progress` от бэкенда). Полоса заполняется только по
@@ -990,12 +991,46 @@ async function renderSettings() {
     $("set-letter").value = cur;
   }
   $("hk-input").value = S.panic_hotkey || t("hotkey.off");
+  const dl = S.deadman_days > 0 ? (Math.max(S.last_checkin, 1) + S.deadman_days * 86400) : 0;
+  $("deadman-note").hidden = !dl;
+  if (dl) $("deadman-note").textContent = t("deadman.note", fmtTime(dl));
+  const duress = !!S.duress_hash;
+  $("duress-state").textContent = duress ? t("duress.on") : t("duress.off");
+  $("btn-duress").textContent = duress ? t("duress.remove") : t("duress.set");
   const burn = S.panic_mode === "burn";
   $("pmode-note").textContent = burn ? t("pmode.burnNote") : "";
   $("pmode-note").hidden = !burn;
   $("pmode-note").classList.toggle("burn", burn);
   renderLicense();
 }
+
+$("btn-duress").addEventListener("click", async () => {
+  if (S.duress_hash) {
+    if (!(await confirmModal(t("duress.title"), t("duress.removeQ"), t("duress.remove")))) return;
+    S = await call("set_duress_password", { password: "" }).catch(() => S);
+    renderSettings();
+    return;
+  }
+  const body = document.createElement("div");
+  body.style.display = "contents";
+  body.innerHTML = `<p class="sub">${esc(t("duress.explain"))}</p>${fieldPw("du-pw", t("duress.pw"))}${fieldPw("du-pw2", t("create.pw2"))}`;
+  const md = openModal({
+    title: t("duress.title"), body,
+    buttons: [{ label: t("common.cancel"), cls: "ghost" }, {
+      label: t("duress.set"), cls: "danger", onClick: async () => {
+        const pw = $("du-pw").value;
+        if ([...pw].length < 4) { toast(t("duress.short"), "err"); return false; }
+        if (pw !== $("du-pw2").value) { toast(t("create.mismatch"), "err"); return false; }
+        const s = await call("set_duress_password", { password: pw }, t("duress.busy")).catch(() => null);
+        if (!s) return false;
+        S = s; renderSettings(); toast(t("duress.done"));
+        return true;
+      },
+    }],
+  });
+  bindForm(md.body, {});
+});
+listen("deadman-fired", () => { refreshStatus().then(() => { renderVaults(); refreshFiles(); }); });
 
 document.querySelectorAll("[data-set]").forEach((el) => {
   const k = el.dataset.set;
@@ -1170,6 +1205,19 @@ $("panic-btn").addEventListener("click", async () => {
 });
 
 listen("progress", (e) => showProgress(e.payload));
+
+// Окно не закрывается, пока идёт долгая операция: бэкенд отменяет закрытие и спрашивает нас.
+listen("close-blocked", (e) => {
+  const p = e.payload || {};
+  $("busy").hidden = false;
+  $("close-ask-title").textContent = t("close.title");
+  $("close-ask-text").textContent = t("close.text", p.stage ? t("progress." + p.stage) : t("close.op"));
+  $("close-wait").textContent = t("close.wait");
+  $("close-force").textContent = t("close.force");
+  $("close-ask").hidden = false;
+});
+$("close-wait").addEventListener("click", () => { $("close-ask").hidden = true; });
+$("close-force").addEventListener("click", () => invoke("force_close"));
 listen("panic-started", () => { modalClose && modalClose(); panicFlash(""); });
 listen("panic-done", (e) => afterPanic(e.payload));
 

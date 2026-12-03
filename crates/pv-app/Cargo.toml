@@ -9,7 +9,7 @@ description = "Panic Vault — шифрованные хранилища с кн
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["tray-icon"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 getrandom = "0.2"
@@ -19,6 +19,7 @@ pv-license = { path = "../pv-license" }
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = "0.14"
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
 
 [target.'cfg(target_os = "android")'.dependencies]
 tauri-plugin-dialog = "2"

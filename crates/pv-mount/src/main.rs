@@ -213,8 +213,13 @@ fn read_keyfile(path: &str) -> Result<Option<Vec<u8>>, String> {
 fn create_raw(op: &ElevatedOp) -> Result<(), String> {
     #[cfg(windows)]
     {
-        if !op.device.starts_with(r"\\.\PhysicalDrive") {
+        let Some(idx) = op.device.strip_prefix(r"\\.\PhysicalDrive").and_then(|n| n.parse::<u32>().ok()) else {
             return Err("not a physical drive".into());
+        };
+        // Если системный диск не удалось определить — отказываем, а не рискуем.
+        let system = system_disks();
+        if system.is_empty() || system.contains(&idx) {
+            return Err("This is the system disk; it cannot be encrypted".into());
         }
         let keyfile = read_keyfile(&op.keyfile)?;
         prog_stage("wipe");
@@ -704,12 +709,69 @@ fn enumerate_drives() -> Vec<DriveInfo> {
     Vec::new()
 }
 
+/// Номера физических дисков, на которых лежит Windows (системный и загрузочный тома).
+/// Такие диски нельзя ни показывать для шифрования, ни принимать в запросе — задачу хелпера
+/// может запустить любой пользователь компьютера.
+#[cfg(windows)]
+fn system_disks() -> Vec<u32> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct DeviceNumber {
+        device_type: u32,
+        device_number: u32,
+        partition_number: u32,
+    }
+    let mut letters: Vec<char> = Vec::new();
+    for var in ["SystemDrive", "windir"] {
+        if let Some(c) = std::env::var(var).ok().and_then(|v| v.chars().next()) {
+            let c = c.to_ascii_uppercase();
+            if !letters.contains(&c) {
+                letters.push(c);
+            }
+        }
+    }
+    if letters.is_empty() {
+        letters.push('C');
+    }
+    let mut out = Vec::new();
+    for l in letters {
+        // Доступ 0: только IOCTL, без чтения тома.
+        let Ok(f) = std::fs::OpenOptions::new().access_mode(0).share_mode(0x3).open(format!(r"\\.\{l}:")) else {
+            continue;
+        };
+        let mut dn = DeviceNumber::default();
+        let mut ret = 0u32;
+        let ok = unsafe {
+            windows_sys::Win32::System::IO::DeviceIoControl(
+                f.as_raw_handle() as _,
+                0x002D_1080, // IOCTL_STORAGE_GET_DEVICE_NUMBER
+                std::ptr::null(),
+                0,
+                (&mut dn as *mut DeviceNumber).cast(),
+                std::mem::size_of::<DeviceNumber>() as u32,
+                &mut ret,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && !out.contains(&dn.device_number) {
+            out.push(dn.device_number);
+        }
+    }
+    out
+}
+
 #[cfg(windows)]
 fn enumerate_drives() -> Vec<DriveInfo> {
     use std::fs::OpenOptions;
     use std::os::windows::fs::OpenOptionsExt;
     let mut out = Vec::new();
+    let system = system_disks();
     for idx in 0..=31u32 {
+        if system.contains(&idx) {
+            continue;
+        }
         let path = format!(r"\\.\PhysicalDrive{idx}");
         let Ok(file) = OpenOptions::new().read(true).share_mode(0x3).open(&path) else { continue };
         let Some((size_bytes, is_removable)) = query_drive_info(&file) else { continue };
@@ -843,5 +905,16 @@ mod tests {
     fn letters() {
         assert_eq!(drive_letter("z:\\"), "Z");
         assert_eq!(drive_letter("Y:"), "Y");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests_windows {
+    #[test]
+    fn system_disk_is_detected() {
+        // Без прав администратора: IOCTL_STORAGE_GET_DEVICE_NUMBER на томе C: доступен всем.
+        let d = super::system_disks();
+        assert!(!d.is_empty(), "system disk must be detected, otherwise raw creation is refused");
+        println!("system disks: {d:?}");
     }
 }

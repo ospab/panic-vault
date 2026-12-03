@@ -256,6 +256,26 @@
             <label class="sw"><input type="checkbox" data-set="panic_close_app"><i></i></label></div>
           <div class="row"><div class="rl"><b data-i18n="set.panicConfirm">Спрашивать подтверждение</b></div>
             <label class="sw"><input type="checkbox" data-set="confirm_panic"><i></i></label></div>
+          <div class="row"><div class="rl"><b data-i18n="set.burnAll">Сжигать заголовки всех известных хранилищ</b><small data-i18n="set.burnAll.d">В режиме «Уничтожить заголовки» — не только открытых и подключённых, но и всех из списка.</small></div>
+            <label class="sw"><input type="checkbox" data-set="panic_burn_all"><i></i></label></div>
+          <div class="row desktop-only"><div class="rl"><b data-i18n="set.background">Работать в фоне</b><small data-i18n="set.background.d">Запуск при входе в Windows, значок в трее; закрытие окна прячет приложение. Горячая клавиша паники работает, даже когда окно закрыто.</small></div>
+            <label class="sw"><input type="checkbox" data-set="background"><i></i></label></div>
+        </div>
+
+        <div class="set-group danger">
+          <h3 data-i18n="set.seizure">Защита при изъятии</h3>
+          <div class="row"><div class="rl"><b data-i18n="set.deadman">Таймер бездействия</b><small data-i18n="set.deadman.d">Если столько дней не вводить пароль хранилища, заголовки всех известных хранилищ сгорят. Запуск приложения входом не считается.</small></div>
+            <select class="sel" data-set="deadman_days" data-num>
+              <option value="0" data-i18n="deadman.off">Выключен</option>
+              <option value="1" data-i18n="deadman.1">1 день</option>
+              <option value="3" data-i18n="deadman.3">3 дня</option>
+              <option value="7" data-i18n="deadman.7">7 дней</option>
+              <option value="14" data-i18n="deadman.14">14 дней</option>
+              <option value="30" data-i18n="deadman.30">30 дней</option>
+            </select></div>
+          <p class="row-note burn" id="deadman-note" hidden></p>
+          <div class="row"><div class="rl"><b data-i18n="set.duress">Пароль-ловушка</b><small data-i18n="set.duress.d">Если ввести его вместо настоящего, приложение молча сожжёт заголовки и ответит «Неверный пароль».</small></div>
+            <div class="actions"><span class="sub" id="duress-state"></span><button class="btn sm" id="btn-duress"></button></div></div>
         </div>
 
         <div class="set-group">
@@ -353,6 +373,11 @@
     <div class="prog-head"><span id="prog-stage"></span><span id="prog-step"></span></div>
     <div class="prog-bar"><div id="prog-fill"></div></div>
     <div class="prog-foot"><span id="prog-item"></span><span id="prog-num"></span></div>
+  </div>
+  <div class="close-ask" id="close-ask" hidden>
+    <b id="close-ask-title"></b>
+    <p id="close-ask-text"></p>
+    <div class="actions"><button class="btn sm ghost" id="close-wait"></button><button class="btn sm danger" id="close-force"></button></div>
   </div>
 </div>
 <div class="toasts" id="toasts"></div>

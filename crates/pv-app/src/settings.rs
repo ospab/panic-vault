@@ -62,6 +62,21 @@ pub struct Settings {
     pub confirm_panic: bool,
     pub remember_recent: bool,
     pub show_hidden: bool,
+    /// Паника в режиме «сжечь» уничтожает заголовки всех известных хранилищ (список недавних
+    /// и тома во внутренней памяти), а не только открытых и подключённых.
+    pub panic_burn_all: bool,
+    /// Работать в фоне (Windows): запуск при входе, значок в трее, закрытие окна прячет его.
+    /// Так горячая клавиша паники и таймер работают, даже когда окно закрыто.
+    pub background: bool,
+    /// Таймер бездействия: через столько дней без входа (успешного ввода пароля) заголовки
+    /// сгорают. 0 — выключен.
+    pub deadman_days: u32,
+    /// Время последнего входа (unix, с). Ведёт только бэкенд.
+    pub last_checkin: u64,
+    /// Пароль-ловушка: соль и Argon2id-хэш (hex). Ведёт только бэкенд; во фронтенд уходит
+    /// лишь признак «задан».
+    pub duress_salt: String,
+    pub duress_hash: String,
     /// Первый запуск пройден (экран приветствия и лицензии).
     pub onboarded: bool,
     pub recent: Vec<Recent>,
@@ -87,6 +102,12 @@ impl Default for Settings {
             confirm_panic: true,
             remember_recent: true,
             show_hidden: false,
+            panic_burn_all: true,
+            background: cfg!(windows),
+            deadman_days: 0,
+            last_checkin: 0,
+            duress_salt: String::new(),
+            duress_hash: String::new(),
             onboarded: false,
             recent: Vec::new(),
         }
