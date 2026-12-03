@@ -20,9 +20,8 @@ scratch/
 /test.exe
 /test.pdb
 
-# Собранные документы ВсОШ содержат данные автора — только локально (собираются из docs/vsosh)
-/docs/vsosh/*.docx
-/docs/vsosh/presentation/
+# Материалы олимпиады ВсОШ — только локально
+/docs/vsosh/
 /vsosh-docs/
 # Ресурсы Windows-установщика, которые tauri копирует в Android-ассеты
 /crates/pv-app/gen/android/app/src/main/assets/*.exe

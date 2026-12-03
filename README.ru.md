@@ -9,7 +9,7 @@ English: [README.md](README.md) · **ospab foundation**
 
 > Статус: **бета, 0.2.x**. Windows 10/11 и Android 7+.
 
-![Список хранилищ](docs/vsosh/img/vaults.png)
+![Список хранилищ](docs/img/vaults.png)
 
 ## Зачем
 
@@ -71,7 +71,6 @@ Panic Vault меняет три вещи:
 | `crates/pv-nbd` | NBD-сервер и клиент: подключение через WNBD и доступ приложения к RAW-флешке |
 | `crates/pv-license` | Офлайн-ключи лицензии (Ed25519) |
 | `third_party/wnbd` | Драйвер WNBD 0.7.0 (LGPL-2.1), см. `NOTICE.md` |
-| `docs/vsosh` | Материалы проекта для олимпиады школьников |
 
 ## Сборка
 

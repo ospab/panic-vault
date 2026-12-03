@@ -8,7 +8,7 @@ else's hands. The encrypted data and the small header needed to decrypt it live 
 
 > Status: **beta, 0.2.x**. Windows 10/11 and Android 7+.
 
-![Vault list](docs/vsosh/img/vaults.png)
+![Vault list](docs/img/vaults.png)
 
 ## Why
 
@@ -71,7 +71,6 @@ Installers are attached to [Releases](../../releases):
 | `crates/pv-nbd` | NBD server and client: drive mounting via WNBD, RAW access for the app |
 | `crates/pv-license` | Offline license keys (Ed25519) |
 | `third_party/wnbd` | WNBD 0.7.0 driver binaries (LGPL-2.1), see `NOTICE.md` |
-| `docs/vsosh` | Materials of the school olympiad project (in Russian) |
 
 ## Build
 
