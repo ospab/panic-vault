@@ -332,9 +332,26 @@ fn simple_reply(s: &mut TcpStream, error: u32, handle: u64) -> io::Result<()> {
 /// Приложение открывает через него RAW-флешку, которую отдаёт помощник ([`RawExport`]):
 /// по сети идут только зашифрованные секторы, расшифровка — в `EncryptedVolume` приложения.
 pub struct NbdClient {
-    stream: Mutex<TcpStream>,
+    inner: Mutex<ClientInner>,
     sector_size: usize,
     sector_count: u64,
+}
+
+/// Секторов в одном блоке кэша: читаем с устройства крупно, а не по сектору.
+const CACHE_BLOCK_SECTORS: u64 = 64;
+/// Сколько блоков держать (при секторе 4 КиБ — 64 МиБ шифртекста).
+const CACHE_MAX_BLOCKS: usize = 256;
+
+/// Соединение и кэш **зашифрованных** блоков.
+///
+/// Библиотека FAT читает таблицу по 4 байта, и без кэша каждое чтение превращалось в запрос
+/// целого сектора по сети к флешке: подсчёт свободного места на томе 1 ГиБ читал устройство
+/// целиком. Устройство открыто только этим клиентом (помощник не отдаёт смонтированную
+/// флешку), поэтому кэш со сквозной записью остаётся согласованным.
+struct ClientInner {
+    stream: TcpStream,
+    blocks: std::collections::HashMap<u64, Vec<u8>>,
+    order: std::collections::VecDeque<u64>,
 }
 
 impl NbdClient {
@@ -381,7 +398,8 @@ impl NbdClient {
         if sector_size == 0 || size % sector_size as u64 != 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "export size is not a multiple of the sector"));
         }
-        Ok(Self { stream: Mutex::new(s), sector_size, sector_count: size / sector_size as u64 })
+        let inner = ClientInner { stream: s, blocks: Default::default(), order: Default::default() };
+        Ok(Self { inner: Mutex::new(inner), sector_size, sector_count: size / sector_size as u64 })
     }
 
     fn request(s: &mut TcpStream, cmd: u16, offset: u64, len: usize, data: Option<&[u8]>) -> io::Result<()> {
@@ -408,8 +426,27 @@ impl NbdClient {
         Ok(())
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, TcpStream> {
-        self.stream.lock().unwrap_or_else(|p| p.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, ClientInner> {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Блок `block` из кэша, при промахе — одним запросом с устройства.
+    fn block<'a>(&self, g: &'a mut ClientInner, block: u64) -> io::Result<&'a [u8]> {
+        if !g.blocks.contains_key(&block) {
+            let first = block * CACHE_BLOCK_SECTORS;
+            let n = CACHE_BLOCK_SECTORS.min(self.sector_count - first) as usize;
+            let mut buf = vec![0u8; n * self.sector_size];
+            Self::request(&mut g.stream, CMD_READ, first * self.sector_size as u64, buf.len(), None)?;
+            g.stream.read_exact(&mut buf)?;
+            if g.order.len() >= CACHE_MAX_BLOCKS {
+                if let Some(old) = g.order.pop_front() {
+                    g.blocks.remove(&old);
+                }
+            }
+            g.order.push_back(block);
+            g.blocks.insert(block, buf);
+        }
+        Ok(&g.blocks[&block])
     }
 }
 
@@ -424,9 +461,10 @@ impl BlockBackend for NbdClient {
         if buf.len() != self.sector_size || index >= self.sector_count {
             return Err(pv_core::Error::Invalid("bad sector read"));
         }
-        let mut s = self.lock();
-        Self::request(&mut s, CMD_READ, index * self.sector_size as u64, buf.len(), None)?;
-        s.read_exact(buf)?;
+        let mut g = self.lock();
+        let data = self.block(&mut g, index / CACHE_BLOCK_SECTORS)?;
+        let off = (index % CACHE_BLOCK_SECTORS) as usize * self.sector_size;
+        buf.copy_from_slice(&data[off..off + self.sector_size]);
         Ok(())
     }
     fn write_sector(&mut self, index: u64, buf: &[u8]) -> pv_core::Result<()> {
@@ -437,13 +475,21 @@ impl BlockBackend for NbdClient {
         if buf.len() % ss != 0 || first + (buf.len() / ss) as u64 > self.sector_count {
             return Err(pv_core::Error::Invalid("bad sector write"));
         }
-        let mut s = self.lock();
-        Self::request(&mut s, CMD_WRITE, first * ss as u64, buf.len(), Some(buf))?;
+        let mut g = self.lock();
+        Self::request(&mut g.stream, CMD_WRITE, first * ss as u64, buf.len(), Some(buf))?;
+        // Сквозная запись: обновить закэшированные копии записанных секторов.
+        for (i, chunk) in buf.chunks(ss).enumerate() {
+            let idx = first + i as u64;
+            if let Some(b) = g.blocks.get_mut(&(idx / CACHE_BLOCK_SECTORS)) {
+                let off = (idx % CACHE_BLOCK_SECTORS) as usize * ss;
+                b[off..off + ss].copy_from_slice(chunk);
+            }
+        }
         Ok(())
     }
     fn flush(&mut self) -> pv_core::Result<()> {
-        let mut s = self.lock();
-        Self::request(&mut s, CMD_FLUSH, 0, 0, None)?;
+        let mut g = self.lock();
+        Self::request(&mut g.stream, CMD_FLUSH, 0, 0, None)?;
         Ok(())
     }
 }
@@ -451,7 +497,8 @@ impl BlockBackend for NbdClient {
 impl Drop for NbdClient {
     fn drop(&mut self) {
         // Вежливое отключение: сервер помощника завершится и освободит устройство.
-        let mut s = self.lock();
+        let mut g = self.lock();
+        let s = &mut g.stream;
         let mut head = Vec::with_capacity(28);
         head.extend_from_slice(&REQUEST_MAGIC.to_be_bytes());
         head.extend_from_slice(&0u16.to_be_bytes());
@@ -625,5 +672,54 @@ mod tests {
         let mut sector = vec![0u8; 4096];
         raw.read_sector(5, &mut sector).unwrap();
         assert_ne!(&sector[100..200], &data[..100]);
+    }
+}
+
+#[cfg(test)]
+mod perf {
+    use super::*;
+    use pv_core::{vaultfs, InMemoryBackend};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+
+    struct Counting<B: BlockBackend>(B, Arc<AtomicU64>);
+    impl<B: BlockBackend> BlockBackend for Counting<B> {
+        fn sector_size(&self) -> usize { self.0.sector_size() }
+        fn sector_count(&self) -> u64 { self.0.sector_count() }
+        fn read_sector(&self, i: u64, b: &mut [u8]) -> pv_core::Result<()> { self.1.fetch_add(1, Ordering::Relaxed); self.0.read_sector(i, b) }
+        fn write_sector(&mut self, i: u64, b: &[u8]) -> pv_core::Result<()> { self.0.write_sector(i, b) }
+        fn write_sectors(&mut self, f: u64, b: &[u8]) -> pv_core::Result<()> { self.0.write_sectors(f, b) }
+    }
+
+    /// Открытие FAT-тома и подсчёт свободного места через NBD не должны читать всё
+    /// устройство: раньше на томе 1 ГиБ это было 256 тыс. запросов к флешке («зависание»).
+    #[test]
+    fn open_stats_over_nbd_reads_little() {
+        let key = [7u8; 64];
+        let sectors = 256 * 256; // 256 МиБ по 4 КиБ
+        let mut vol = EncryptedVolume::new(InMemoryBackend::new(4096, sectors), &key).unwrap();
+        vaultfs::format(&mut vol, "T").unwrap();
+        let reads = Arc::new(AtomicU64::new(0));
+        let mut exp = RawExport(Counting(vol.into_backend(), reads.clone()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let h = thread::spawn(move || {
+            let (s, _) = listener.accept().unwrap();
+            serve_stream_named(s, &mut exp, Some("t")).unwrap();
+        });
+        let t0 = std::time::Instant::now();
+        let client = NbdClient::connect(addr, "t", 4096).unwrap();
+        let mut v = EncryptedVolume::new(client, &key).unwrap();
+        let layout = vaultfs::detect_layout(&v);
+        let t1 = t0.elapsed();
+        let fs = vaultfs::VaultFs::open(&mut v).unwrap();
+        let st = fs.stats().unwrap();
+        fs.close().unwrap();
+        let t2 = t0.elapsed();
+        println!("layout {layout:?} in {t1:?}; stats total={} free={} in {t2:?}; device sector reads={}", st.total_bytes, st.free_bytes, reads.load(Ordering::Relaxed));
+        assert!(reads.load(Ordering::Relaxed) < 1000, "too many device reads");
+        drop(v);
+        h.join().unwrap();
     }
 }

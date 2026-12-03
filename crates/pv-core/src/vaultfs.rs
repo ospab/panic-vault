@@ -87,11 +87,14 @@ pub struct PartIo<'a, B: BlockBackend> {
     start: u64,
     len: u64,
     pos: u64,
+    /// Последний расшифрованный сектор. `fatfs` читает таблицу FAT по 4 байта; без этого
+    /// каждое такое чтение заново расшифровывало целый сектор XTS.
+    last: Option<(u64, zeroize::Zeroizing<Vec<u8>>)>,
 }
 
 impl<'a, B: BlockBackend> PartIo<'a, B> {
     pub fn new(vol: &'a mut EncryptedVolume<B>, start: u64, len: u64) -> Self {
-        Self { vol, start, len, pos: 0 }
+        Self { vol, start, len, pos: 0, last: None }
     }
 }
 
@@ -101,9 +104,25 @@ impl<B: BlockBackend> Read for PartIo<'_, B> {
             return Ok(0);
         }
         let n = (self.len - self.pos).min(buf.len() as u64) as usize;
-        self.vol
-            .read_bytes(self.start + self.pos, &mut buf[..n])
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        let ss = self.vol.sector_size() as u64;
+        let abs = self.start + self.pos;
+        let (idx, within) = (abs / ss, (abs % ss) as usize);
+        if within + n <= ss as usize && n < ss as usize {
+            // Короткое чтение внутри одного сектора — из кэша последнего сектора.
+            if self.last.as_ref().map(|(i, _)| *i) != Some(idx) {
+                let mut sector = zeroize::Zeroizing::new(vec![0u8; ss as usize]);
+                self.vol
+                    .read_plain_sector(idx, &mut sector)
+                    .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+                self.last = Some((idx, sector));
+            }
+            let (_, sector) = self.last.as_ref().expect("cached above");
+            buf[..n].copy_from_slice(&sector[within..within + n]);
+        } else {
+            self.vol
+                .read_bytes(abs, &mut buf[..n])
+                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+        }
         self.pos += n as u64;
         Ok(n)
     }
@@ -115,6 +134,7 @@ impl<B: BlockBackend> Write for PartIo<'_, B> {
             return Err(io::Error::new(io::ErrorKind::WriteZero, "end of partition"));
         }
         let n = (self.len - self.pos).min(buf.len() as u64) as usize;
+        self.last = None; // запись могла изменить закэшированный сектор
         self.vol
             .write_bytes(self.start + self.pos, &buf[..n])
             .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
