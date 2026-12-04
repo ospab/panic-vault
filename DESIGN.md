@@ -107,9 +107,13 @@ registers a global hotkey, so panic works while the window is closed. A second l
 focuses the running instance.
 
 **Duress password.** Only a random salt and an Argon2id hash are stored. Every password
-entry (open, mount, change password, resize) is first compared with it in constant time.
-On a match the headers of all known vaults are destroyed and the usual "Wrong password, key
-file or header" error is shown; the recent list is kept, so nothing gives the trigger away.
+entry (open, mount, change password, resize) is first compared with it, without an early
+exit. On a match the command does **not** return at once: it goes down exactly the same path
+as a wrong password (the Argon2id of the header, the helper call when mounting) and the
+headers of all known vaults are destroyed on the way out, before the usual "Wrong password,
+key file or header" reaches the UI. So the answer takes as long as for a typo; an immediate
+answer would be about twice as fast and would give the trap away. The recent list is kept
+for the same reason.
 
 **Inactivity timer.** With a period of N days (1–30), if no password is entered successfully
 for N days, the headers are destroyed. Merely launching the app does not count, otherwise
@@ -121,7 +125,7 @@ app runs; on Android also by WorkManager about once an hour, even when the app i
 ```
  pv-app (Tauri 2): UI, commands, panic,      pv-core: header · keyslot · kdf · xts
  tray, hotkey, timer ─────── direct calls ──► volume · file/raw backend · vaultfs (FAT)
-      │ op.json / progress.json
+      │ named pipe (request, progress, result)
       ▼
  pv-mount (elevated, scheduled task) ──► pv-nbd-serve ──► WNBD ──► drive Z:
                                     └──► pv-nbd-serve --raw ──► (encrypted sectors) ──► pv-app
@@ -130,9 +134,27 @@ app runs; on Android also by WorkManager about once an hour, even when the app i
 - **pv-core** has no OS dependencies and no `unsafe` except the raw Windows device module.
   Keys exist only on the Rust side and never reach the web UI.
 - **pv-mount** is the only elevated part. The installer registers it as a scheduled task,
-  so UAC is asked once at installation. The app passes a request in `op.json`, which the
-  helper shreds right after reading. The helper refuses the system disk: it finds the
+  so UAC is asked once at installation. The helper refuses the system disk: it finds the
   physical disk that holds the Windows folder and never lists or accepts it.
+- **App ↔ helper channel.** The task starts `pv-mount elevated`, which opens the named pipe
+  `\\.\pipe\PanicVault.Helper.<session>`; the request (with the password, when mounting)
+  travels only in memory and never touches the disk. Both ends check each other:
+  - the helper creates the pipe as its first and only instance, so it refuses to start if
+    another process already holds the name, and lets ordinary users read and write data
+    but not create instances of their own;
+  - the helper answers only `pv-app.exe` from its own folder in the same Windows session;
+    anyone else is disconnected, and the helper exits if the app does not connect within
+    30 s;
+  - the app sends the request only after checking that the pipe server is `pv-mount.exe`
+    from the app's folder.
+
+  This holds because the installer gives the installation folder its own ACL: full
+  control for Administrators and SYSTEM, read and execute for Users. Without that, a folder
+  outside Program Files (say `D:\Panic Vault`) would inherit write access for all users,
+  and anyone could replace the helper the task runs elevated. Mount records live in the
+  user's folder, so before terminating a process listed there the helper checks that it
+  really is `pv-nbd-serve.exe` or `wnbd-client.exe`. The app ignores the WebView2
+  environment variables that could open a debugging port on the genuine app.
 - **Mounting as a drive:** the helper opens the vault, starts `pv-nbd-serve` (password and a
   one-time export token over stdin), and the WNBD driver connects with that token; Windows
   reads the FAT itself. NBD FLUSH/FUA are honoured, the file is opened write-through.
@@ -161,13 +183,15 @@ app runs; on Android also by WorkManager about once an hour, even when the app i
   computer off rather than sleeping when travelling, and disable hibernation.
 - Windows logs that a USB device was attached; the app hides the contents, not the fact of
   use.
-- When mounting, the helper briefly receives the password through `op.json`, which is
-  shredded immediately; moving to a named pipe is planned.
+- Code already running as the same user can still drive the app itself or read its
+  memory: no user-mode program can defend against that (Microsoft does not treat UAC as a
+  security boundary either). The channel checks above remove the cheap route, a forged
+  request to the elevated helper, not this one.
 - Hidden volumes and keeping the key file in a TPM are not implemented yet.
 
 ## 9. Tests
 
-`cargo test -p pv-core -p pv-license -p pv-mount -p pv-nbd` runs 54 tests, also on every push
+`cargo test -p pv-core -p pv-license -p pv-mount -p pv-nbd` runs 55 tests, also on every push
 in GitHub Actions. They check, among others: a wrong password or a missing key file does
 not open a vault; a changed wrapped key or salt is detected; malformed headers are rejected
 without panics; the device holds ciphertext, not plaintext; equal plaintext differs per

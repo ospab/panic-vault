@@ -5,8 +5,12 @@
 //! «Panic Vault Elevated Helper» (создаётся установщиком — без UAC-запроса при каждом
 //! использовании). Если задачи нет (dev-сборка), хелпер запускается через UAC (runas).
 //!
-//! Протокол: GUI пишет `%LOCALAPPDATA%\PanicVault\op.json` с уникальным `id`, запускает
-//! хелпер и ждёт `result.json` с тем же `id`. Вызовы сериализуются мьютексом.
+//! Протокол: приложение запускает помощника, подключается к его именованному каналу
+//! `\\.\pipe\PanicVault.Helper.<сеанс>`, проверяет, что сервер канала — `pv-mount.exe` из папки
+//! приложения, и отправляет запрос строкой JSON. В ответ идут строки прогресса и одна строка с
+//! результатом. Пароль передаётся только в памяти и на диск не попадает; помощник со своей
+//! стороны отвечает только `pv-app.exe` из своей папки (см. `pv-mount/src/ipc.rs`).
+//! Вызовы сериализуются мьютексом.
 //! Активные подключения хелпер хранит в `%LOCALAPPDATA%\PanicVault\mounts\<L>.json` —
 //! поэтому список дисков переживает перезапуск приложения.
 
@@ -108,6 +112,96 @@ mod imp {
             .unwrap_or(false)
     }
 
+    fn session_of(pid: u32) -> u32 {
+        let mut s = 0u32;
+        unsafe { windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut s) };
+        s
+    }
+
+    fn pipe_name() -> String {
+        format!(r"\\.\pipe\PanicVault.Helper.{}", session_of(std::process::id()))
+    }
+
+    fn process_image(pid: u32) -> Option<PathBuf> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h == 0 {
+                return None;
+            }
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(h);
+            ok.then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
+        }
+    }
+
+    /// Подключиться к каналу помощника и убедиться, что на другом конце именно наш
+    /// `pv-mount.exe`, а не процесс, занявший имя канала раньше него.
+    fn connect(deadline: Instant) -> Result<std::fs::File, String> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_GENERIC_READ, FILE_WRITE_DATA, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
+        };
+        use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+        let name: Vec<u16> = pipe_name().encode_utf16().chain(std::iter::once(0)).collect();
+        let h = loop {
+            // Без FILE_APPEND_DATA (он же FILE_CREATE_PIPE_INSTANCE): канал разрешает
+            // пользователям только чтение и запись данных.
+            let h = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    FILE_GENERIC_READ | FILE_WRITE_DATA,
+                    0,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                    0,
+                )
+            };
+            if h != INVALID_HANDLE_VALUE {
+                break h;
+            }
+            let e = unsafe { GetLastError() };
+            if Instant::now() > deadline {
+                return Err(format!("The helper did not start (pipe error {e})"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        let mut pid = 0u32;
+        let ours = helper_exe();
+        let trusted = unsafe { GetNamedPipeServerProcessId(h, &mut pid) } != 0
+            && match (process_image(pid), ours) {
+                (Some(img), Some(ours)) => same_file(&img, &ours),
+                _ => false,
+            };
+        if !trusted {
+            unsafe { CloseHandle(h) };
+            return Err("The helper channel is held by an unknown program; the request was not sent".into());
+        }
+        Ok(unsafe { std::fs::File::from_raw_handle(h as _) })
+    }
+
+    /// Файлы обмена версий до 0.2.6: в них мог остаться запрос с паролем.
+    fn remove_legacy_files(dir: &std::path::Path) {
+        use std::sync::Once;
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            for f in ["op.json", "result.json", "result.tmp", "progress.json", "progress.ptmp"] {
+                let p = dir.join(f);
+                if let Ok(m) = std::fs::metadata(&p) {
+                    let mut junk = vec![0u8; m.len() as usize];
+                    let _ = getrandom::getrandom(&mut junk);
+                    let _ = std::fs::write(&p, &junk);
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        });
+    }
+
     fn new_id() -> String {
         let mut b = [0u8; 12];
         let _ = getrandom::getrandom(&mut b);
@@ -115,7 +209,7 @@ mod imp {
     }
 
     /// Запустить хелпер: задачей планировщика или, если её нет, через UAC.
-    fn launch(op_path: &std::path::Path) -> Result<(), String> {
+    fn launch() -> Result<(), String> {
         if installed() {
             let ok = hidden_cmd("schtasks")
                 .args(["/Run", "/TN", TASK])
@@ -129,7 +223,7 @@ mod imp {
             }
         }
         let exe = helper_exe().ok_or("pv-mount.exe not found next to the application")?;
-        runas(&exe, &format!("elevated \"{}\"", op_path.display()))
+        runas(&exe, "elevated")
     }
 
     fn runas(exe: &std::path::Path, args: &str) -> Result<(), String> {
@@ -150,61 +244,59 @@ mod imp {
         Ok(())
     }
 
-    /// Выполнить операцию хелпера. Пока она идёт, прогресс из `progress.json` (хелпер пишет
-    /// его с тем же `id`) передаётся в `on_progress`. `timeout` отсчитывается от последнего
-    /// сообщения о прогрессе: долгая, но живая операция (разметка большой флешки) не обрывается.
+    /// Выполнить операцию помощника. Строки прогресса передаются в `on_progress`. `timeout`
+    /// отсчитывается от последнего сообщения: долгая, но живая операция (разметка большой
+    /// флешки) не обрывается.
     pub fn call(
         mut op: serde_json::Value,
         timeout: Duration,
         on_progress: &mut dyn FnMut(&serde_json::Value),
     ) -> Result<serde_json::Value, String> {
+        use std::io::{BufRead, Write};
         let _g = LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        let dir = state_dir();
-        let op_path = dir.join("op.json");
-        let res_path = dir.join("result.json");
-        let prog_path = dir.join("progress.json");
-        let _ = std::fs::remove_file(&res_path);
-        let _ = std::fs::remove_file(&prog_path);
+        remove_legacy_files(&state_dir());
         let id = new_id();
         op["id"] = serde_json::json!(id);
-        std::fs::write(&op_path, serde_json::to_vec(&op).map_err(|e| e.to_string())?)
-            .map_err(|e| format!("write op: {e}"))?;
-        if let Err(e) = launch(&op_path) {
-            let _ = std::fs::remove_file(&op_path);
-            return Err(e);
+        let mut request = zeroize::Zeroizing::new(serde_json::to_vec(&op).map_err(|e| e.to_string())?);
+        if let Some(serde_json::Value::String(s)) = op.get_mut("password") {
+            zeroize::Zeroize::zeroize(s);
         }
-        let mut deadline = Instant::now() + timeout;
-        let mut last_prog = Vec::new();
+        request.push(b'\n');
+
+        launch()?;
+        // UAC-запрос (если задачи нет) может ждать пользователя — даём на подключение столько же,
+        // сколько на саму операцию.
+        let mut pipe = connect(Instant::now() + timeout.max(Duration::from_secs(30)))?;
+        pipe.write_all(&request).map_err(|e| format!("send to helper: {e}"))?;
+        drop(request);
+
+        let reader = pipe.try_clone().map_err(|e| e.to_string())?;
+        let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(reader).split(b'\n') {
+                let Ok(line) = line else { break };
+                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&line) {
+                    if tx.send(v).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
         loop {
-            if let Ok(b) = std::fs::read(&prog_path) {
-                if b != last_prog {
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) {
-                        if v["id"].as_str() == Some(id.as_str()) {
-                            on_progress(&v);
-                            deadline = Instant::now() + timeout;
-                        }
+            match rx.recv_timeout(timeout) {
+                Ok(v) if v["type"] == "progress" => on_progress(&v),
+                Ok(v) if v["type"] == "result" => {
+                    if v["ok"].as_bool() == Some(true) {
+                        return Ok(v);
                     }
-                    last_prog = b;
+                    return Err(v["error"].as_str().unwrap_or("helper error").to_string());
+                }
+                Ok(_) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Err("The helper did not respond in time".into()),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("The helper exited without a result".into())
                 }
             }
-            if let Ok(b) = std::fs::read(&res_path) {
-                if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b) {
-                    if v["id"].as_str() == Some(id.as_str()) {
-                        let _ = std::fs::remove_file(&res_path);
-                        let _ = std::fs::remove_file(&prog_path);
-                        if v["ok"].as_bool() == Some(true) {
-                            return Ok(v);
-                        }
-                        return Err(v["error"].as_str().unwrap_or("helper error").to_string());
-                    }
-                }
-            }
-            if Instant::now() > deadline {
-                // Пароль не должен остаться на диске, если хелпер так и не стартовал.
-                let _ = std::fs::remove_file(&op_path);
-                return Err("The helper did not respond in time".into());
-            }
-            std::thread::sleep(Duration::from_millis(150));
         }
     }
 

@@ -3152,6 +3152,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tauri-plugin-single-instance",
  "windows-sys 0.52.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -3197,6 +3198,7 @@ dependencies = [
  "windows-sys 0.52.0",
  "winfsp",
  "winfsp-sys",
+ "zeroize",
 ]
 
 [[package]]

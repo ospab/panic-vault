@@ -522,10 +522,7 @@ async fn open_vault(
     if vault_path.is_empty() || header_path.is_empty() {
         return Err("Choose the vault and its header".into());
     }
-    if guard::is_duress(&app, &password) {
-        guard::trigger_duress(&app);
-        return Err("Wrong password, key file or header".into());
-    }
+    let duress = guard::Duress::check(&app, &password);
     if let Some(m) = helper::mounts().into_iter().find(|m| m.device.eq_ignore_ascii_case(&vault_path)) {
         return Err(format!("This vault is mounted as drive {}: — unmount it first", m.letter));
     }
@@ -551,6 +548,9 @@ async fn open_vault(
     pr.stage("kdf", 0);
     let volume = open_volume(&header_bytes, password.as_bytes(), keyfile.as_deref(), backend)
         .map_err(|_| "Wrong password, key file or header".to_string())?;
+    if duress.armed() {
+        return Err("Wrong password, key file or header".into());
+    }
     let layout = vaultfs::detect_layout(&volume);
 
     guard::checkin(&app);
@@ -616,10 +616,7 @@ async fn change_password(
     if new_password.is_empty() {
         return Err("The new password cannot be empty".into());
     }
-    if guard::is_duress(&app, &old_password) {
-        guard::trigger_duress(&app);
-        return Err("The current password or key file is wrong".into());
-    }
+    let duress = guard::Duress::check(&app, &old_password);
     let header_bytes = platform::read_any(&app, &header_path).map_err(err)?;
     let header = Header::decode(&header_bytes).map_err(err)?;
     let old_k = read_keyfile(&app, &old_keyfile)?;
@@ -628,6 +625,9 @@ async fn change_password(
     let master = header
         .open(old_password.as_bytes(), old_k.as_deref())
         .map_err(|_| "The current password or key file is wrong".to_string())?;
+    if duress.armed() {
+        return Err("The current password or key file is wrong".into());
+    }
     let new_k = read_keyfile(&app, &new_keyfile)?;
     let cred = match new_k {
         Some(k) => Credential::with_keyfile(new_password.into_bytes(), k),
@@ -654,10 +654,8 @@ async fn change_password(
 /// При любой ошибке старый контейнер остаётся нетронутым.
 #[tauri::command]
 async fn resize_vault(app: tauri::AppHandle, state: State<'_, AppState>, password: String, size_mb: u64) -> CmdResult<VaultStatus> {
-    if guard::is_duress(&app, &password) {
-        guard::trigger_duress(&app);
-        return Err("Wrong password, key file or header".into());
-    }
+    // Объявлен до блокировки сессии: сжигание при выходе идёт уже после её освобождения.
+    let duress = guard::Duress::check(&app, &password);
     let mut g = state.session.lock().unwrap();
     let s = g.as_mut().ok_or("The vault is locked")?;
     if is_raw_path(&s.vault_path) {
@@ -688,6 +686,9 @@ async fn resize_vault(app: tauri::AppHandle, state: State<'_, AppState>, passwor
     let master = header
         .open(password.as_bytes(), keyfile.as_deref())
         .map_err(|_| "Wrong password, key file or header".to_string())?;
+    if duress.armed() {
+        return Err("Wrong password, key file or header".into());
+    }
 
     let path = PathBuf::from(&s.vault_path);
     let tmp = path.with_extension("pv-resize");
@@ -1066,10 +1067,7 @@ async fn mount_vault(
     drive: String,
     read_only: bool,
 ) -> CmdResult<String> {
-    if guard::is_duress(&app, &password) {
-        guard::trigger_duress(&app);
-        return Err("Wrong password, key file or header".into());
-    }
+    let duress = guard::Duress::check(&app, &password);
     require_paid("Mounting as a drive")?;
     // Сессия этого же тома держит файл — закрываем её.
     {
@@ -1080,6 +1078,10 @@ async fn mount_vault(
     }
     let mut pr = Progress::new(&app, 0);
     let letter = helper::mount(&vault_path, &header_path, &keyfile_path, &password, &drive, read_only, &mut |v| pr.relay(v))?;
+    if duress.armed() {
+        // Пароль-ловушка совпал с настоящим: диск снимет сама «паника» при выходе.
+        return Err("Wrong password, key file or header".into());
+    }
     guard::checkin(&app);
     platform::notify_drive(&letter, true);
     let kind = if is_raw_path(&vault_path) || vault_path == "auto" { "flash" } else { "file" };
@@ -1165,6 +1167,19 @@ pub(crate) fn request_quit(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Помощник с правами администратора доверяет pv-app.exe по пути к файлу. Через эти
+    // переменные окружения посторонний мог бы запустить настоящее приложение с открытым
+    // портом отладки WebView2 и управлять им извне — поэтому они игнорируются.
+    #[cfg(windows)]
+    for var in [
+        "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS",
+        "WEBVIEW2_BROWSER_EXECUTABLE_FOLDER",
+        "WEBVIEW2_USER_DATA_FOLDER",
+        "WEBVIEW2_RELEASE_CHANNEL_PREFERENCE",
+        "WEBVIEW2_PIPE_FOR_SCRIPT_DEBUGGER",
+    ] {
+        std::env::remove_var(var);
+    }
     let builder = tauri::Builder::default();
     let builder = platform::plugins(builder);
     builder

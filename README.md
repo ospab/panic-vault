@@ -37,7 +37,7 @@ Panic Vault changes three things:
   Open it right in the app, or mount it as a drive. The system disk is never offered.
 - Background mode with a tray icon and a **global panic hotkey** (`Ctrl+Alt+Shift+P` by
   default) that works while you are in another program.
-- Duress password (stored only as a salted Argon2id hash, compared in constant time).
+- Duress password (stored only as a salted Argon2id hash, compared without early exit; a duress attempt takes as long to answer as a typo).
 - Inactivity timer, 1–30 days; on Android it is checked by the system even when the app is
   closed.
 - Progress bars tied to bytes actually written; resize, rename, change password, header

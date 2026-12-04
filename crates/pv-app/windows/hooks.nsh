@@ -15,6 +15,18 @@
 ; unprivileged.
 
 !macro NSIS_HOOK_POSTINSTALL
+  ; The task below runs pv-mount.exe from $INSTDIR with administrator rights, and
+  ; the helper trusts pv-app.exe only because it sits in the same folder. Both hold
+  ; only if ordinary users cannot write to $INSTDIR. Program Files is protected,
+  ; but a folder chosen elsewhere (for example D:\Panic Vault) inherits the drive
+  ; root's ACL, where Authenticated Users have Modify: anyone could then replace
+  ; pv-mount.exe and get it started elevated. So the folder gets its own ACL:
+  ; full control for Administrators and SYSTEM, read and execute for Users.
+  ; Children pick it up through inheritance.
+  DetailPrint "Restricting write access to the installation folder..."
+  nsExec::ExecToLog 'icacls "$INSTDIR" /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /Q'
+  Pop $R6
+
   ; Tauri drops bundled resources under $INSTDIR\resources, but the task points at
   ; $INSTDIR\pv-mount.exe, so copy the helper up beside the app. CopyFiles takes a
   ; target DIRECTORY (not a file path) as destination.
@@ -75,15 +87,13 @@
   ; PowerShell single quotes and the shell's double quotes appear literally.
   ; $$ is an escaped literal dollar for PowerShell variables.
   ;
-  ; The helper is invoked as:  pv-mount.exe elevated "%LOCALAPPDATA%\PanicVault\op.json"
-  ; The GUI writes the per-operation request to op.json before starting the task;
-  ; [char]34 quotes the path so a username with a space still resolves. The
-  ; principal is the SID S-1-5-32-545 (BUILTIN\Users) so a per-machine install
-  ; serves every account, not only the installing user; the SID is used because
-  ; the group name is localized. %LOCALAPPDATA% is left unexpanded for Task
-  ; Scheduler to resolve per running user.
+  ; The helper is invoked as:  pv-mount.exe elevated
+  ; It then waits on a named pipe for the GUI's request (see pv-mount/src/ipc.rs);
+  ; nothing is passed through files. The principal is the SID S-1-5-32-545
+  ; (BUILTIN\Users) so a per-machine install serves every account, not only the
+  ; installing user; the SID is used because the group name is localized.
   DetailPrint "Registering the Panic Vault elevated helper task..."
-  nsExec::ExecToLog `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$act = New-ScheduledTaskAction -Execute '$INSTDIR\pv-mount.exe' -Argument ('elevated ' + [char]34 + '%LOCALAPPDATA%\PanicVault\op.json' + [char]34); $$prn = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Highest; $$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel; Register-ScheduledTask -TaskName 'Panic Vault Elevated Helper' -Action $$act -Principal $$prn -Settings $$set -Force | Out-Null"`
+  nsExec::ExecToLog `powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$act = New-ScheduledTaskAction -Execute '$INSTDIR\pv-mount.exe' -Argument 'elevated'; $$prn = New-ScheduledTaskPrincipal -GroupId 'S-1-5-32-545' -RunLevel Highest; $$set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances Parallel; Register-ScheduledTask -TaskName 'Panic Vault Elevated Helper' -Action $$act -Principal $$prn -Settings $$set -Force | Out-Null"`
   Pop $R0
 
   ${If} $R0 == 0

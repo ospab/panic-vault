@@ -71,6 +71,37 @@ pub fn trigger_duress(app: &tauri::AppHandle) {
     let _ = crate::burn_everything(app, false);
 }
 
+/// Проверка пароля-ловушки, не заметная по времени ответа.
+///
+/// Если сразу ответить «неверный пароль», ответ придёт заметно быстрее обычного: при обычной
+/// ошибке выполняется ещё и Argon2 с параметрами заголовка (а при подключении — весь вызов
+/// помощника). Поэтому команда с паролем-ловушкой проходит тот же путь, что и с неверным
+/// паролем, а заголовки сгорают при выходе из команды (`Drop`), до того как ответ уйдёт в
+/// интерфейс. Если пароль-ловушка случайно совпал с настоящим, команда всё равно обязана
+/// вернуть ошибку: для этого после успешной проверки пароля вызывается [`Duress::armed`].
+pub struct Duress<'a> {
+    app: &'a tauri::AppHandle,
+    armed: bool,
+}
+
+impl<'a> Duress<'a> {
+    pub fn check(app: &'a tauri::AppHandle, password: &str) -> Self {
+        Duress { app, armed: is_duress(app, password) }
+    }
+
+    pub fn armed(&self) -> bool {
+        self.armed
+    }
+}
+
+impl Drop for Duress<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            trigger_duress(self.app);
+        }
+    }
+}
+
 /// Отметить вход (успешный ввод пароля) — таймер бездействия начинается заново.
 pub fn checkin(app: &tauri::AppHandle) {
     let st = app.state::<AppState>();

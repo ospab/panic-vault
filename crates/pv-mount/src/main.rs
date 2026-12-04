@@ -1,7 +1,8 @@
 //! Помощник Panic Vault с правами администратора: сырые флешки и подключение тома как диска.
 //!
 //! Использование:
-//!   pv-mount elevated <op.json>      — запуск из задачи планировщика (без UAC)
+//!   pv-mount elevated                — запуск из задачи планировщика (без UAC); запрос
+//!                                      приходит по именованному каналу, см. `ipc.rs`
 //!   pv-mount list                    — перечислить физические диски (нужен админ)
 //!   pv-mount mounts                  — активные подключения
 //!   pv-mount umount <Z:> [hard]      — отключить диск
@@ -24,6 +25,9 @@
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+#[cfg(windows)]
+mod ipc;
+
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -32,8 +36,7 @@ use serde::{Deserialize, Serialize};
 
 const SECTOR_SIZE: usize = 4096;
 
-/// Запрос, который GUI кладёт в op.json перед запуском задачи. Файл затирается хелпером
-/// сразу после чтения.
+/// Запрос приложения. Приходит по именованному каналу и на диск не попадает.
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ElevatedOp {
@@ -69,7 +72,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(String::as_str).unwrap_or("");
     let r = match cmd {
-        "elevated" => run_elevated(args.get(2).map(String::as_str).unwrap_or("")),
+        // Аргумент после `elevated` (путь к op.json у версий до 0.2.6) игнорируется.
+        "elevated" => run_elevated(),
         "list" => {
             println!("{}", serde_json::to_string_pretty(&enumerate_drives()).unwrap_or_default());
             Ok(())
@@ -80,7 +84,7 @@ fn main() {
         }
         "umount" => nbd_umount(args.get(2).map(String::as_str).unwrap_or(""), args.get(3).map(String::as_str) == Some("hard")),
         _ => {
-            eprintln!("usage: pv-mount elevated <op.json> | list | mounts | umount <Z:> [hard]");
+            eprintln!("usage: pv-mount elevated | list | mounts | umount <Z:> [hard]");
             std::process::exit(2);
         }
     };
@@ -98,12 +102,22 @@ fn attach_parent_console() {
     }
 }
 
-// ─── Выполнение запроса из op.json ──────────────────────────────────────────────
-
-// ─── Прогресс для GUI ───────────────────────────────────────────────────────────
+// ─── Канал к приложению ─────────────────────────────────────────────────────────
 //
-// GUI ждёт результат, читая `progress.json` с тем же `id`: этап (ключ перевода), номер шага
-// и, где объём измерим, записанные байты. Пишется атомарно (tmp + rename) не чаще 10 раз/с.
+// Ответы — строки JSON: `{"type":"progress", ...}` (этап — ключ перевода, номер шага и, где
+// объём измерим, записанные байты; не чаще 10 раз/с) и один `{"type":"result", ...}` в конце.
+
+static OUT: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
+
+fn send(v: &serde_json::Value) {
+    use std::io::Write;
+    if let Some(f) = OUT.lock().unwrap_or_else(|p| p.into_inner()).as_mut() {
+        let mut line = serde_json::to_vec(v).unwrap_or_default();
+        line.push(b'\n');
+        let _ = f.write_all(&line);
+        let _ = f.flush();
+    }
+}
 
 struct Prog {
     id: String,
@@ -124,14 +138,9 @@ fn prog_begin(id: &str, steps: u32) {
 
 fn prog_write(p: &mut Prog) {
     p.last = Instant::now();
-    let v = serde_json::json!({
-        "id": p.id, "stage": p.stage, "step": p.step, "steps": p.steps, "done": p.done, "total": p.total,
-    });
-    let path = state_dir().join("progress.json");
-    let tmp = path.with_extension("ptmp");
-    if std::fs::write(&tmp, serde_json::to_vec(&v).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    send(&serde_json::json!({
+        "type": "progress", "id": p.id, "stage": p.stage, "step": p.step, "steps": p.steps, "done": p.done, "total": p.total,
+    }));
 }
 
 /// Следующий шаг операции.
@@ -155,13 +164,25 @@ fn prog_bytes(done: u64, total: u64) {
     }
 }
 
-fn run_elevated(args_path: &str) -> Result<(), String> {
-    if args_path.is_empty() {
-        return Err("no op file path".into());
-    }
-    let raw = std::fs::read(args_path).map_err(|e| format!("read op: {e}"))?;
-    shred_file(args_path); // пароль не должен пережить одно чтение
-    let op: ElevatedOp = serde_json::from_slice(&raw).map_err(|e| format!("bad op json: {e}"))?;
+/// Прочитать один запрос из канала (строка JSON, не больше 1 МиБ).
+#[cfg(windows)]
+fn receive_op() -> Result<ElevatedOp, String> {
+    use std::io::{BufRead, Read};
+    let pipe = ipc::accept()?;
+    let reader = pipe.try_clone().map_err(|e| e.to_string())?;
+    *OUT.lock().unwrap_or_else(|p| p.into_inner()) = Some(pipe);
+    let mut raw = zeroize::Zeroizing::new(Vec::new());
+    std::io::BufReader::new(reader.take(1 << 20)).read_until(b'\n', &mut raw).map_err(|e| format!("read request: {e}"))?;
+    serde_json::from_slice(&raw).map_err(|e| format!("bad request: {e}"))
+}
+
+#[cfg(not(windows))]
+fn receive_op() -> Result<ElevatedOp, String> {
+    Err("the helper runs on Windows only".into())
+}
+
+fn run_elevated() -> Result<(), String> {
+    let mut op = receive_op()?;
     match op.op.as_str() {
         "create" => prog_begin(&op.id, 4),
         "nbd-mount" => prog_begin(&op.id, 5),
@@ -186,6 +207,7 @@ fn run_elevated(args_path: &str) -> Result<(), String> {
         other => Err(format!("unknown op: {other}")),
     };
     write_result(&op.id, &res);
+    zeroize::Zeroize::zeroize(&mut op.password);
     res.map(|_| ())
 }
 
@@ -197,11 +219,8 @@ fn write_result(id: &str, res: &Result<serde_json::Value, String>) {
     v["id"] = serde_json::json!(id);
     v["ok"] = serde_json::json!(res.is_ok());
     v["error"] = serde_json::json!(res.as_ref().err().cloned().unwrap_or_default());
-    let path = state_dir().join("result.json");
-    let tmp = path.with_extension("tmp");
-    if std::fs::write(&tmp, serde_json::to_vec(&v).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&tmp, &path);
-    }
+    v["type"] = serde_json::json!("result");
+    send(&v);
 }
 
 fn read_keyfile(path: &str) -> Result<Option<Vec<u8>>, String> {
@@ -248,15 +267,6 @@ fn create_raw(op: &ElevatedOp) -> Result<(), String> {
 }
 
 // ─── Состояние на диске ─────────────────────────────────────────────────────────
-
-fn shred_file(path: &str) {
-    if let Ok(meta) = std::fs::metadata(path) {
-        let mut junk = vec![0u8; meta.len() as usize];
-        let _ = getrandom::getrandom(&mut junk);
-        let _ = std::fs::write(path, &junk);
-    }
-    let _ = std::fs::remove_file(path);
-}
 
 fn state_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
@@ -334,6 +344,21 @@ fn check_wnbd_client() -> Result<(), String> {
             "WNBD driver is not installed (wnbd-client not found). Reinstall Panic Vault — the installer includes the driver.".into(),
         ),
         Err(e) => Err(format!("wnbd-client: {e}")),
+    }
+}
+
+/// Процесс `pid` запущен из файла с именем `name` (без учёта регистра).
+fn is_our_process(pid: u32, name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        ipc::process_image(pid)
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case(name)))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pid, name);
+        false
     }
 }
 
@@ -673,11 +698,15 @@ fn nbd_umount(drive: &str, hard: bool) -> Result<(), String> {
     }
 
     // 3. Сервер завершается сам после DISC; если нет — добиваем.
+    // Запись лежит в папке пользователя, и подменить в ней PID может кто угодно, поэтому
+    // завершаем процесс, только если это действительно наш сервер или wnbd-client.
     if let Some(r) = &rec {
-        if !wait_pid_exit(r.serve_pid, Duration::from_secs(if hard { 1 } else { 5 })) {
+        if is_our_process(r.serve_pid, "pv-nbd-serve.exe")
+            && !wait_pid_exit(r.serve_pid, Duration::from_secs(if hard { 1 } else { 5 }))
+        {
             kill_pid(r.serve_pid);
         }
-        if !wait_pid_exit(r.map_pid, Duration::from_secs(1)) {
+        if is_our_process(r.map_pid, "wnbd-client.exe") && !wait_pid_exit(r.map_pid, Duration::from_secs(1)) {
             kill_pid(r.map_pid);
         }
     }
